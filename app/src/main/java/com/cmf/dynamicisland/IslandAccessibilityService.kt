@@ -29,20 +29,19 @@ class IslandAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        when (event.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                val pkg = event.packageName?.toString() ?: return
-                if (pkg != packageName && !pkg.contains("systemui")) {
-                    currentForegroundPackage = pkg
-                    sendBroadcast(Intent("com.cmf.dynamicisland.FOREGROUND_CHANGED").setPackage(packageName))
-                }
+        val pkg = event.packageName?.toString() ?: rootInActiveWindow?.packageName?.toString() ?: ""
+
+        if (pkg.isNotEmpty() && pkg != packageName && !pkg.contains("systemui")) {
+            if (pkg != currentForegroundPackage) {
+                currentForegroundPackage = pkg
+                sendBroadcast(Intent("com.cmf.dynamicisland.FOREGROUND_CHANGED").setPackage(packageName))
             }
-            AccessibilityEvent.TYPE_VIEW_CLICKED,
-            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
-                val pkg = event.packageName?.toString() ?: ""
-                if (pkg != packageName) {
-                    onScreenTouchedOutside?.invoke()
-                }
+        }
+
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
+            event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            if (pkg != packageName) {
+                onScreenTouchedOutside?.invoke()
             }
         }
     }
