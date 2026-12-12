@@ -53,6 +53,16 @@ import kotlin.math.abs
 
 class IslandOverlayService : Service() {
 
+    data class IslandItem(
+        val id: String,
+        val type: String, // WHATSAPP, TELEGRAM, INSTAGRAM, SMS, CALL, MUSIC, TORCH, SYSTEM
+        val title: String,
+        val subtitle: String,
+        val sourcePkg: String,
+        val art: Bitmap? = null,
+        val expiresAt: Long = 0L
+    )
+
     private lateinit var windowManager: WindowManager
     private lateinit var windowHost: FrameLayout
     private lateinit var rootContainer: LinearLayout
@@ -61,51 +71,33 @@ class IslandOverlayService : Service() {
     private lateinit var compactRow: LinearLayout
     private lateinit var leftIcon: ImageView
     private lateinit var leftBadgeText: TextView
-    private lateinit var rightWaveform: TextView
+    private lateinit var rightBadgeText: TextView
 
-    private lateinit var expandedCard: LinearLayout
-    private lateinit var expandedArt: ImageView
-    private lateinit var expandedTitle: TextView
-    private lateinit var expandedSubtitle: TextView
-    private lateinit var controlsRow: LinearLayout
+    private lateinit var expandedStackContainer: LinearLayout
 
     private var isExpanded = false
     private var isVisible = false
-    private var isDismissedForCurrent = false
-    private var lastTrackTitle: String? = null
+    private var activeIndex = 0
+    private var dismissedSongTitle: String? = null
 
+    private val items = mutableListOf<IslandItem>()
     private var activeController: MediaController? = null
     private var wasCharging = false
     private var isTorchOn = false
     private var rearCameraId: String? = null
     private lateinit var cameraManager: CameraManager
 
-    private var alertTitle: String? = null
-    private var alertBody: String? = null
-    private var alertType: String? = null
-    private var waveTick = 0
-
     private val handler = Handler(Looper.getMainLooper())
 
-    private val persistentTypes = setOf("WHATSAPP", "TELEGRAM", "INSTAGRAM", "SMS", "CALL")
-
-    private val clearAlertRunnable = Runnable {
-        alertTitle = null
-        alertBody = null
-        alertType = null
-        isExpanded = false
-        renderIsland(animateBounds = true)
-    }
-
-    private val waveRunnable = object : Runnable {
+    private val expiryChecker = object : Runnable {
         override fun run() {
-            val isPlaying = activeController?.playbackState?.state == PlaybackState.STATE_PLAYING
-            if (isVisible && isPlaying && alertTitle == null && !isTorchOn && !isExpanded) {
-                val frames = arrayOf("ılılı", "lılıl", "ıliıl", "lııli")
-                rightWaveform.text = frames[waveTick % frames.size]
-                waveTick++
-                handler.postDelayed(this, 360)
+            val now = System.currentTimeMillis()
+            val removed = items.removeAll { it.expiresAt in 1..now }
+            if (removed) {
+                if (items.isEmpty()) isExpanded = false
+                renderIsland(animateBounds = true)
             }
+            handler.postDelayed(this, 1000L)
         }
     }
 
@@ -113,9 +105,7 @@ class IslandOverlayService : Service() {
         override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
             if (cameraId == rearCameraId) {
                 isTorchOn = enabled
-                if (enabled) {
-                    isExpanded = false
-                }
+                syncSystemItems()
                 renderIsland(animateBounds = true)
             }
         }
@@ -124,17 +114,18 @@ class IslandOverlayService : Service() {
     private val mediaCallback = object : MediaController.Callback() {
         override fun onPlaybackStateChanged(state: PlaybackState?) {
             if (state?.state != PlaybackState.STATE_PLAYING) {
-                isDismissedForCurrent = false
+                dismissedSongTitle = null
             }
+            syncSystemItems()
             renderIsland(animateBounds = false)
         }
 
         override fun onMetadataChanged(metadata: MediaMetadata?) {
             val newTitle = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
-            if (newTitle != null && newTitle != lastTrackTitle) {
-                lastTrackTitle = newTitle
-                isDismissedForCurrent = false
+            if (newTitle != null && newTitle != dismissedSongTitle) {
+                dismissedSongTitle = null
             }
+            syncSystemItems()
             renderIsland(animateBounds = false)
         }
     }
@@ -147,9 +138,9 @@ class IslandOverlayService : Service() {
             val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
 
             if (isCharging && !wasCharging && level >= 0) {
-                triggerAlert("CHARGING", "Charging", "$level%", 3500L)
+                upsertItem(IslandItem("BAT", "SYSTEM", "Charging", "$level%", "", expiresAt = System.currentTimeMillis() + 3500L))
             } else if (!isCharging && level in 1..20 && wasCharging) {
-                triggerAlert("LOW_BAT", "Low Battery", "$level% remaining", 3500L)
+                upsertItem(IslandItem("BAT", "SYSTEM", "Low Battery", "$level% remaining", "", expiresAt = System.currentTimeMillis() + 3500L))
             }
             wasCharging = isCharging
         }
@@ -166,38 +157,84 @@ class IslandOverlayService : Service() {
                         intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                     }
                     val name = try { device?.name } catch (_: SecurityException) { null } ?: "Audio Device"
-                    triggerAlert("BLUETOOTH", "Connected", name, 4000L)
+                    upsertItem(IslandItem("BT", "SYSTEM", "Connected", name, "", expiresAt = System.currentTimeMillis() + 4000L))
                 }
                 BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED -> {
                     val state = intent.getIntExtra(BluetoothAdapter.EXTRA_CONNECTION_STATE, -1)
                     if (state == BluetoothAdapter.STATE_CONNECTED) {
-                        triggerAlert("BLUETOOTH", "Bluetooth", "Earphones Connected", 4000L)
+                        upsertItem(IslandItem("BT", "SYSTEM", "Bluetooth", "Earphones Connected", "", expiresAt = System.currentTimeMillis() + 4000L))
                     }
                 }
             }
         }
     }
 
-    private val eventReceiver = object : BroadcastReceiver() {
+    private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            val type = intent?.getStringExtra("type") ?: return
-            val title = intent.getStringExtra("title") ?: return
-            val text = intent.getStringExtra("text") ?: ""
-            val duration = if (type in persistentTypes) 0L else 5000L
-            triggerAlert(type, title, text, duration)
+            when (intent?.action) {
+                "com.cmf.dynamicisland.LIVE_EVENT" -> {
+                    val type = intent.getStringExtra("type") ?: return
+                    val title = intent.getStringExtra("title") ?: return
+                    val text = intent.getStringExtra("text") ?: ""
+                    val pkg = when (type) {
+                        "WHATSAPP" -> "com.whatsapp"
+                        "TELEGRAM" -> "org.telegram"
+                        "INSTAGRAM" -> "com.instagram"
+                        "SMS" -> "messaging"
+                        else -> ""
+                    }
+                    val persistent = type in setOf("WHATSAPP", "TELEGRAM", "INSTAGRAM", "SMS", "CALL")
+                    val expiry = if (persistent) 0L else System.currentTimeMillis() + 5000L
+                    upsertItem(IslandItem("MSG_$type", type, title, text, pkg, expiresAt = expiry))
+                }
+                "com.cmf.dynamicisland.FOREGROUND_CHANGED" -> {
+                    // Auto-remove message alert if user opened that exact app
+                    val fg = IslandAccessibilityService.currentForegroundPackage
+                    if (fg.isNotEmpty()) {
+                        items.removeAll { it.sourcePkg.isNotEmpty() && fg.contains(it.sourcePkg) }
+                    }
+                    renderIsland(animateBounds = false)
+                }
+                "com.cmf.dynamicisland.UPDATE_STYLE" -> {
+                    applyBackgroundTransparency()
+                }
+            }
         }
     }
 
-    private fun triggerAlert(type: String, title: String, body: String, durationMs: Long) {
-        alertType = type
-        alertTitle = title
-        alertBody = body
-        isExpanded = true
-        handler.removeCallbacks(clearAlertRunnable)
-        if (durationMs > 0L) {
-            handler.postDelayed(clearAlertRunnable, durationMs)
-        }
+    private fun upsertItem(newItem: IslandItem) {
+        items.removeAll { it.id == newItem.id }
+        items.add(0, newItem)
+        activeIndex = 0
         renderIsland(animateBounds = true)
+    }
+
+    private fun syncSystemItems() {
+        items.removeAll { it.id == "TORCH" || it.id == "MUSIC" }
+
+        if (isTorchOn) {
+            items.add(0, IslandItem("TORCH", "TORCH", "Torch ON", "Tap to turn off", ""))
+        }
+
+        val isPlaying = activeController?.playbackState?.state == PlaybackState.STATE_PLAYING
+        if (isPlaying) {
+            val meta = activeController?.metadata
+            val songTitle = meta?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "Music"
+            if (songTitle != dismissedSongTitle) {
+                val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "Playing"
+                val art: Bitmap? = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                    ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+                val mediaPkg = activeController?.packageName ?: ""
+                items.add(IslandItem("MUSIC", "MUSIC", songTitle, artist, mediaPkg, art))
+            }
+        }
+    }
+
+    private fun applyBackgroundTransparency() {
+        val prefs = getSharedPreferences("island_prefs", Context.MODE_PRIVATE)
+        val alpha = prefs.getInt("bg_alpha", 255).coerceIn(55, 255)
+        pillBackground.setColor(Color.argb(alpha, 0, 0, 0))
+        pillBackground.setStroke((1 * resources.displayMetrics.density).toInt(), Color.argb((alpha * 0.45f).toInt(), 90, 90, 90))
     }
 
     override fun onCreate() {
@@ -206,6 +243,16 @@ class IslandOverlayService : Service() {
 
         val accService = IslandAccessibilityService.instance
         windowManager = (accService?.getSystemService(WINDOW_SERVICE) ?: getSystemService(WINDOW_SERVICE)) as WindowManager
+
+        // Collapse expanded island when user taps anywhere else on screen
+        IslandAccessibilityService.onScreenTouchedOutside = {
+            handler.post {
+                if (isExpanded) {
+                    isExpanded = false
+                    renderIsland(animateBounds = true)
+                }
+            }
+        }
 
         cameraManager = getSystemService(CAMERA_SERVICE) as CameraManager
         try {
@@ -225,12 +272,10 @@ class IslandOverlayService : Service() {
         }
 
         pillBackground = GradientDrawable().apply {
-            setColor(Color.BLACK)
             cornerRadius = dp(36).toFloat()
-            setStroke(dp(1), Color.parseColor("#333333"))
         }
+        applyBackgroundTransparency()
 
-        // Fuller, bolder Apple-style pill height (42dp) and generous padding
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -244,7 +289,6 @@ class IslandOverlayService : Service() {
             )
         }
 
-        // Wider 82dp side columns so song titles & sender names look bold and readable
         val sideWidth = dp(82)
         val cameraHoleWidth = dp(28)
 
@@ -286,96 +330,31 @@ class IslandOverlayService : Service() {
             layoutParams = LinearLayout.LayoutParams(sideWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
-        rightWaveform = TextView(this).apply {
-            text = "ılılı"
-            textSize = 12.5f
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#FF6B6B"))
+        // Clean status label without red waveform lines
+        rightBadgeText = TextView(this).apply {
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#B0B0B0"))
             gravity = Gravity.END
+            maxLines = 1
         }
 
-        rightBox.addView(rightWaveform)
+        rightBox.addView(rightBadgeText)
 
         compactRow.addView(leftBox)
         compactRow.addView(cameraGap)
         compactRow.addView(rightBox)
 
-        expandedCard = LinearLayout(this).apply {
+        expandedStackContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             visibility = View.GONE
-            setPadding(dp(14), dp(14), dp(14), dp(12))
+            setPadding(dp(12), dp(12), dp(12), dp(10))
             minimumWidth = dp(325)
         }
 
-        val infoRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        expandedArt = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply {
-                setMargins(0, 0, dp(12), 0)
-            }
-            scaleType = ImageView.ScaleType.CENTER_CROP
-        }
-
-        val textStack = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        expandedTitle = TextView(this).apply {
-            textSize = 15.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-
-        expandedSubtitle = TextView(this).apply {
-            textSize = 13f
-            setTextColor(Color.parseColor("#B8B8B8"))
-            maxLines = 3
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(3), 0, 0)
-        }
-
-        textStack.addView(expandedTitle)
-        textStack.addView(expandedSubtitle)
-        infoRow.addView(expandedArt)
-        infoRow.addView(textStack)
-
-        controlsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, dp(10), 0, 0)
-        }
-
-        controlsRow.addView(createControlBtn("⏮", dp(22)) {
-            activeController?.transportControls?.skipToPrevious()
-        })
-        controlsRow.addView(createControlBtn("⏯", dp(22)) {
-            val state = activeController?.playbackState?.state
-            if (state == PlaybackState.STATE_PLAYING) {
-                activeController?.transportControls?.pause()
-            } else {
-                activeController?.transportControls?.play()
-            }
-        })
-        controlsRow.addView(createControlBtn("⏭", dp(22)) {
-            activeController?.transportControls?.skipToNext()
-        })
-
-        expandedCard.addView(infoRow)
-        expandedCard.addView(controlsRow)
-
         rootContainer.addView(compactRow)
-        rootContainer.addView(expandedCard)
+        rootContainer.addView(expandedStackContainer)
         windowHost.addView(rootContainer)
 
         var downRawX = 0f
@@ -402,29 +381,30 @@ class IslandOverlayService : Service() {
                         isSwiping = true
                         v.scaleX = 1f
                         v.scaleY = 1f
-                        v.translationX = deltaX
-                        v.alpha = (1f - (abs(deltaX) / dp(140))).coerceIn(0.2f, 1f)
+                        v.translationX = deltaX * 0.45f
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                    v.animate().scaleX(1f).scaleY(1f).translationX(0f).setDuration(160).start()
                     val deltaX = event.rawX - downRawX
-                    if (isSwiping && abs(deltaX) > dp(45)) {
-                        val direction = if (deltaX > 0) 1f else -1f
-                        swipeDismiss(direction)
-                    } else if (isSwiping) {
-                        v.animate().translationX(0f).alpha(1f).setDuration(180).start()
-                    } else {
-                        v.translationX = 0f
-                        if (isTorchOn && alertTitle == null) {
-                            try {
-                                rearCameraId?.let { cameraManager.setTorchMode(it, false) }
-                            } catch (_: Exception) {}
-                        } else {
-                            isExpanded = !isExpanded
+                    val visibleList = getVisibleItems()
+                    if (isSwiping && abs(deltaX) > dp(40)) {
+                        // Swipe switches between WhatsApp, Songs, Torch inside the island!
+                        if (visibleList.size > 1) {
+                            activeIndex = if (deltaX < 0) {
+                                (activeIndex + 1) % visibleList.size
+                            } else {
+                                (activeIndex - 1 + visibleList.size) % visibleList.size
+                            }
                             renderIsland(animateBounds = true)
+                        } else if (visibleList.size == 1) {
+                            // Single item swipe dismisses it
+                            removeItem(visibleList[0])
                         }
+                    } else if (!isSwiping) {
+                        isExpanded = !isExpanded
+                        renderIsland(animateBounds = true)
                     }
                     isSwiping = false
                     true
@@ -465,24 +445,70 @@ class IslandOverlayService : Service() {
         }
         registerReceiver(bluetoothReceiver, btFilter)
 
-        val filter = IntentFilter("com.cmf.dynamicisland.LIVE_EVENT")
+        val stateFilter = IntentFilter().apply {
+            addAction("com.cmf.dynamicisland.LIVE_EVENT")
+            addAction("com.cmf.dynamicisland.FOREGROUND_CHANGED")
+            addAction("com.cmf.dynamicisland.UPDATE_STYLE")
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(eventReceiver, filter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(stateReceiver, stateFilter, RECEIVER_NOT_EXPORTED)
         } else {
-            registerReceiver(eventReceiver, filter)
+            registerReceiver(stateReceiver, stateFilter)
         }
 
+        handler.post(expiryChecker)
         setupMediaListener()
+    }
+
+    private fun getVisibleItems(): List<IslandItem> {
+        val fg = IslandAccessibilityService.currentForegroundPackage
+        // Hide an item while its own app is open in foreground; show automatically when minimized!
+        return items.filter { item ->
+            item.sourcePkg.isEmpty() || fg.isEmpty() || !fg.contains(item.sourcePkg)
+        }
+    }
+
+    private fun removeItem(item: IslandItem) {
+        items.removeAll { it.id == item.id }
+        if (item.id == "MUSIC") {
+            dismissedSongTitle = item.title
+        } else if (item.id == "TORCH") {
+            try { rearCameraId?.let { cameraManager.setTorchMode(it, false) } } catch (_: Exception) {}
+        }
+        if (getVisibleItems().isEmpty()) {
+            isExpanded = false
+        }
+        renderIsland(animateBounds = true)
+    }
+
+    private fun openItemApp(item: IslandItem) {
+        isExpanded = false
+        renderIsland(animateBounds = false)
+        if (item.id == "TORCH") {
+            try { rearCameraId?.let { cameraManager.setTorchMode(it, false) } } catch (_: Exception) {}
+            return
+        }
+        val pkgToOpen = when (item.type) {
+            "WHATSAPP" -> "com.whatsapp"
+            "TELEGRAM" -> "org.telegram.messenger"
+            "INSTAGRAM" -> "com.instagram.android"
+            else -> item.sourcePkg
+        }
+        if (pkgToOpen.isNotEmpty()) {
+            val launch = packageManager.getLaunchIntentForPackage(pkgToOpen)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(launch)
+            }
+        }
     }
 
     private fun applyAppleSpringTransition(expanding: Boolean) {
         val bounds = ChangeBounds().apply {
-            duration = if (expanding) 380L else 300L
+            duration = if (expanding) 380L else 280L
             interpolator = if (expanding) OvershootInterpolator(1.15f) else DecelerateInterpolator(1.4f)
         }
-        val fade = Fade().apply {
-            duration = 180L
-        }
+        val fade = Fade().apply { duration = 160L }
         val transition = TransitionSet().apply {
             ordering = TransitionSet.ORDERING_TOGETHER
             addTransition(bounds)
@@ -491,190 +517,193 @@ class IslandOverlayService : Service() {
         TransitionManager.beginDelayedTransition(windowHost, transition)
     }
 
-    private fun swipeDismiss(direction: Float) {
-        val density = resources.displayMetrics.density
-        isVisible = false
-        isExpanded = false
-        handler.removeCallbacks(waveRunnable)
-
-        val hadAlert = alertTitle != null
-        if (hadAlert) {
-            handler.removeCallbacks(clearAlertRunnable)
-            alertTitle = null
-            alertBody = null
-            alertType = null
-        } else if (isTorchOn) {
-            try {
-                rearCameraId?.let { cameraManager.setTorchMode(it, false) }
-            } catch (_: Exception) {}
-        } else {
-            isDismissedForCurrent = true
-        }
-
-        rootContainer.animate().cancel()
-        rootContainer.animate()
-            .translationX(direction * 220f * density)
-            .alpha(0f)
-            .setDuration(220)
-            .setInterpolator(AccelerateInterpolator())
-            .setListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    if (!isVisible) {
-                        windowHost.visibility = View.GONE
-                    }
-                    rootContainer.translationX = 0f
-                    rootContainer.alpha = 1f
-                    rootContainer.animate().setListener(null)
-                    if (hadAlert) {
-                        renderIsland(animateBounds = false)
-                    }
-                }
-            })
-            .start()
-    }
-
-    private fun createControlBtn(symbol: String, pad: Int, action: () -> Unit): TextView {
-        return TextView(this).apply {
-            text = symbol
-            textSize = 22f
-            setTextColor(Color.WHITE)
-            setPadding(pad, pad / 3, pad, pad / 3)
-            isClickable = true
-            setOnClickListener { action() }
-        }
-    }
-
     private fun renderIsland(animateBounds: Boolean) {
         val density = resources.displayMetrics.density
-        val isPlaying = activeController?.playbackState?.state == PlaybackState.STATE_PLAYING
+        fun dp(v: Int): Int = (v * density).toInt()
+        val visibleList = getVisibleItems()
+
+        if (visibleList.isEmpty()) {
+            animateHide()
+            return
+        }
+
+        if (activeIndex >= visibleList.size) activeIndex = 0
+        val current = visibleList[activeIndex]
 
         if (animateBounds && isVisible) {
             applyAppleSpringTransition(isExpanded)
         }
 
-        // 1. Notifications / Calls / Battery / Bluetooth / Timer
-        if (alertTitle != null) {
-            if (isExpanded) {
-                pillBackground.cornerRadius = 28f * density
-                compactRow.visibility = View.GONE
-                expandedCard.visibility = View.VISIBLE
-                controlsRow.visibility = View.GONE
-                expandedArt.visibility = View.GONE
+        if (isExpanded) {
+            pillBackground.cornerRadius = 28f * density
+            compactRow.visibility = View.GONE
+            expandedStackContainer.visibility = View.VISIBLE
+            expandedStackContainer.removeAllViews()
 
-                expandedTitle.text = when (alertType) {
-                    "WHATSAPP" -> "💬  $alertTitle"
-                    "TELEGRAM" -> "✈️  $alertTitle"
-                    "INSTAGRAM" -> "📸  $alertTitle"
-                    "SMS" -> "✉️  $alertTitle"
-                    "CALL" -> "📞  $alertTitle"
-                    "CHARGING" -> "⚡  $alertTitle"
-                    "LOW_BAT" -> "🪫  $alertTitle"
-                    "BLUETOOTH" -> "🎧  $alertTitle"
-                    "TIMER" -> "⏱  $alertTitle"
-                    else -> "🔔  $alertTitle"
-                }
-                expandedTitle.setTextColor(
-                    when (alertType) {
-                        "WHATSAPP" -> Color.parseColor("#25D366")
-                        "TELEGRAM" -> Color.parseColor("#2AABEE")
-                        "INSTAGRAM" -> Color.parseColor("#E1306C")
-                        "SMS" -> Color.parseColor("#38BDF8")
-                        "CALL" -> Color.parseColor("#34C759")
-                        "CHARGING" -> Color.parseColor("#30D158")
-                        "LOW_BAT" -> Color.parseColor("#FF453A")
-                        "BLUETOOTH" -> Color.parseColor("#60A5FA")
-                        else -> Color.parseColor("#FF9F0A")
+            // Show ALL active items (WhatsApp, Songs, Torch) inside expanded Island
+            visibleList.forEachIndexed { idx, item ->
+                if (idx > 0) {
+                    val divider = View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
+                        ).apply { setMargins(0, dp(8), 0, dp(8)) }
+                        setBackgroundColor(Color.parseColor("#2A2A2A"))
                     }
-                )
-                expandedSubtitle.text = alertBody ?: ""
-                expandedSubtitle.visibility = if (alertBody.isNullOrEmpty()) View.GONE else View.VISIBLE
-            } else {
-                pillBackground.cornerRadius = 36f * density
-                expandedCard.visibility = View.GONE
-                compactRow.visibility = View.VISIBLE
-                handler.removeCallbacks(waveRunnable)
-
-                leftIcon.setImageResource(
-                    if (alertType == "CALL") android.R.drawable.sym_action_call
-                    else android.R.drawable.sym_action_chat
-                )
-                leftBadgeText.text = alertTitle ?: ""
-                rightWaveform.text = when (alertType) {
-                    "CALL" -> "CALL"
-                    "TIMER" -> "TIMER"
-                    else -> "NEW"
+                    expandedStackContainer.addView(divider)
                 }
-                rightWaveform.setTextColor(
-                    when (alertType) {
-                        "WHATSAPP" -> Color.parseColor("#25D366")
-                        "TELEGRAM" -> Color.parseColor("#2AABEE")
-                        "INSTAGRAM" -> Color.parseColor("#E1306C")
-                        "SMS" -> Color.parseColor("#38BDF8")
-                        "CALL" -> Color.parseColor("#34C759")
-                        else -> Color.parseColor("#FF9F0A")
+
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                }
+
+                val topLine = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setOnClickListener { openItemApp(item) }
+                }
+
+                val iconView = ImageView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                        setMargins(0, 0, dp(10), 0)
                     }
-                )
-            }
-            animateShow()
-            return
-        }
-
-        // 2. Active Flashlight Indicator (Tap to turn off)
-        if (isTorchOn) {
-            pillBackground.cornerRadius = 36f * density
-            expandedCard.visibility = View.GONE
-            compactRow.visibility = View.VISIBLE
-            handler.removeCallbacks(waveRunnable)
-
-            leftIcon.setImageResource(android.R.drawable.ic_menu_view)
-            leftBadgeText.text = "Torch"
-            rightWaveform.text = "OFF"
-            rightWaveform.setTextColor(Color.parseColor("#FACC15"))
-            animateShow()
-            return
-        }
-
-        // 3. Music Playback
-        if (isPlaying && !isDismissedForCurrent) {
-            val meta = activeController?.metadata
-            val songTitle = meta?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "Music"
-            lastTrackTitle = songTitle
-            val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "Playing"
-            val art: Bitmap? = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
-
-            if (isExpanded) {
-                pillBackground.cornerRadius = 30f * density
-                compactRow.visibility = View.GONE
-                expandedCard.visibility = View.VISIBLE
-                controlsRow.visibility = View.VISIBLE
-                expandedTitle.text = songTitle
-                expandedTitle.setTextColor(Color.WHITE)
-                expandedSubtitle.text = artist
-                expandedSubtitle.visibility = View.VISIBLE
-                if (art != null) {
-                    expandedArt.setImageBitmap(art)
-                } else {
-                    expandedArt.setImageResource(android.R.drawable.ic_media_play)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    if (item.art != null) {
+                        setImageBitmap(item.art)
+                    } else {
+                        setImageResource(
+                            when (item.type) {
+                                "MUSIC" -> android.R.drawable.ic_media_play
+                                "CALL" -> android.R.drawable.sym_action_call
+                                "TORCH" -> android.R.drawable.ic_menu_view
+                                else -> android.R.drawable.sym_action_chat
+                            }
+                        )
+                    }
                 }
-                expandedArt.visibility = View.VISIBLE
-            } else {
-                pillBackground.cornerRadius = 36f * density
-                expandedCard.visibility = View.GONE
-                compactRow.visibility = View.VISIBLE
-                leftBadgeText.text = songTitle
-                rightWaveform.setTextColor(Color.parseColor("#FF6B6B"))
-                if (art != null) {
-                    leftIcon.setImageBitmap(art)
-                } else {
-                    leftIcon.setImageResource(android.R.drawable.ic_media_play)
+
+                val textCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
-                handler.removeCallbacks(waveRunnable)
-                handler.post(waveRunnable)
+
+                val titleTv = TextView(this).apply {
+                    text = item.title
+                    textSize = 14.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(
+                        when (item.type) {
+                            "WHATSAPP" -> Color.parseColor("#25D366")
+                            "TELEGRAM" -> Color.parseColor("#2AABEE")
+                            "INSTAGRAM" -> Color.parseColor("#E1306C")
+                            "TORCH" -> Color.parseColor("#FACC15")
+                            else -> Color.WHITE
+                        }
+                    )
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+
+                val subTv = TextView(this).apply {
+                    text = item.subtitle
+                    textSize = 12.5f
+                    setTextColor(Color.parseColor("#B8B8B8"))
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+
+                textCol.addView(titleTv)
+                textCol.addView(subTv)
+
+                // Dismiss "✕" button for each item ("vaddu anukunte povaali")
+                val closeBtn = TextView(this).apply {
+                    text = "✕"
+                    textSize = 16f
+                    setTextColor(Color.parseColor("#999999"))
+                    setPadding(dp(12), dp(6), dp(6), dp(6))
+                    setOnClickListener { removeItem(item) }
+                }
+
+                topLine.addView(iconView)
+                topLine.addView(textCol)
+                topLine.addView(closeBtn)
+                row.addView(topLine)
+
+                if (item.type == "MUSIC") {
+                    val ctrls = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER
+                        setPadding(0, dp(6), 0, 0)
+                    }
+                    ctrls.addView(createControlBtn("⏮", dp(20)) { activeController?.transportControls?.skipToPrevious() })
+                    ctrls.addView(createControlBtn("⏯", dp(20)) {
+                        val st = activeController?.playbackState?.state
+                        if (st == PlaybackState.STATE_PLAYING) activeController?.transportControls?.pause()
+                        else activeController?.transportControls?.play()
+                    })
+                    ctrls.addView(createControlBtn("⏭", dp(20)) { activeController?.transportControls?.skipToNext() })
+                    row.addView(ctrls)
+                }
+
+                expandedStackContainer.addView(row)
             }
-            animateShow()
         } else {
-            animateHide()
+            pillBackground.cornerRadius = 36f * density
+            expandedStackContainer.visibility = View.GONE
+            compactRow.visibility = View.VISIBLE
+
+            if (current.art != null) {
+                leftIcon.setImageBitmap(current.art)
+            } else {
+                leftIcon.setImageResource(
+                    when (current.type) {
+                        "MUSIC" -> android.R.drawable.ic_media_play
+                        "CALL" -> android.R.drawable.sym_action_call
+                        "TORCH" -> android.R.drawable.ic_menu_view
+                        else -> android.R.drawable.sym_action_chat
+                    }
+                )
+            }
+
+            leftBadgeText.text = current.title
+            // Clean right badge without red lines; shows "+1" if multiple items are stacked inside
+            rightBadgeText.text = if (visibleList.size > 1) {
+                "+${visibleList.size - 1}"
+            } else {
+                when (current.type) {
+                    "WHATSAPP" -> "WA"
+                    "TELEGRAM" -> "TG"
+                    "INSTAGRAM" -> "IG"
+                    "TORCH" -> "OFF"
+                    "MUSIC" -> "PLAY"
+                    else -> ""
+                }
+            }
+            rightBadgeText.setTextColor(
+                when (current.type) {
+                    "WHATSAPP" -> Color.parseColor("#25D366")
+                    "TELEGRAM" -> Color.parseColor("#2AABEE")
+                    "INSTAGRAM" -> Color.parseColor("#E1306C")
+                    "TORCH" -> Color.parseColor("#FACC15")
+                    else -> Color.parseColor("#A1A1AA")
+                }
+            )
+        }
+
+        animateShow()
+    }
+
+    private fun createControlBtn(symbol: String, pad: Int, action: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = symbol
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            setPadding(pad, pad / 4, pad, pad / 4)
+            isClickable = true
+            setOnClickListener { action() }
         }
     }
 
@@ -704,7 +733,6 @@ class IslandOverlayService : Service() {
         if (!isVisible) return
         isVisible = false
         isExpanded = false
-        handler.removeCallbacks(waveRunnable)
 
         val scaleX = PropertyValuesHolder.ofFloat(View.SCALE_X, 1.0f, 0.5f)
         val scaleY = PropertyValuesHolder.ofFloat(View.SCALE_Y, 1.0f, 0.5f)
@@ -737,7 +765,7 @@ class IslandOverlayService : Service() {
         activeController?.unregisterCallback(mediaCallback)
         activeController = if (!controllers.isNullOrEmpty()) controllers[0] else null
         activeController?.registerCallback(mediaCallback, handler)
-        isDismissedForCurrent = false
+        syncSystemItems()
         renderIsland(animateBounds = false)
     }
 
@@ -755,15 +783,8 @@ class IslandOverlayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "com.cmf.dynamicisland.ACTION_SHOW_ALERT") {
-            val type = intent.getStringExtra("type") ?: "MSG"
-            val title = intent.getStringExtra("title") ?: ""
-            val text = intent.getStringExtra("text") ?: ""
-            if (title.isNotEmpty()) {
-                val duration = if (type in persistentTypes) 0L else 5000L
-                triggerAlert(type, title, text, duration)
-            }
-        }
+        syncSystemItems()
+        renderIsland(animateBounds = false)
         return START_STICKY
     }
 
@@ -774,7 +795,7 @@ class IslandOverlayService : Service() {
         activeController?.unregisterCallback(mediaCallback)
         unregisterReceiver(batteryReceiver)
         unregisterReceiver(bluetoothReceiver)
-        unregisterReceiver(eventReceiver)
+        unregisterReceiver(stateReceiver)
         windowManager.removeView(windowHost)
     }
 
