@@ -21,6 +21,15 @@
             </intent-filter>
         </activity>
 
+        <receiver
+            android:name=".SecretCodeReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.provider.Telephony.SECRET_CODE" />
+                <data android:scheme="android_secret_code" android:host="263" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".IslandOverlayService"
             android:exported="false"
