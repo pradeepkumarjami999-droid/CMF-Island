@@ -24,7 +24,7 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "CMF Phone 1 Dynamic Island"
+            text = "System Capsule Settings"
             textSize = 22f
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, 50)
@@ -62,10 +62,18 @@ class MainActivity : Activity() {
                     } else {
                         startService(intent)
                     }
-                    Toast.makeText(this@MainActivity, "Island యాక్టివేట్ అయింది!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "System Capsule సిద్ధంగా ఉంది!", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(this@MainActivity, "ముందుగా Overlay పర్మిషన్ ఇవ్వండి", Toast.LENGTH_SHORT).show()
                 }
+            }
+        }
+
+        val btnStop = Button(this).apply {
+            text = "4. పూర్తిగా ఆపండి"
+            setOnClickListener {
+                stopService(Intent(this@MainActivity, IslandOverlayService::class.java))
+                Toast.makeText(this@MainActivity, "System Capsule ఆగిపోయింది!", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -73,6 +81,7 @@ class MainActivity : Activity() {
         layout.addView(btnOverlay)
         layout.addView(btnNotification)
         layout.addView(btnStart)
+        layout.addView(btnStop)
 
         setContentView(layout)
     }
