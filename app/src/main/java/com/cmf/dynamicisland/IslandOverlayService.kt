@@ -163,12 +163,13 @@ class IslandOverlayService : Service() {
             setStroke(dp(1), Color.parseColor("#2E2E2E"))
         }
 
+        // 42dp height extends just past the 38dp status-bar touch dead-zone so Android registers touches
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = pillBackground
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-            minimumHeight = dp(34)
+            setPadding(dp(12), dp(8), dp(12), dp(10))
+            minimumHeight = dp(42)
             visibility = View.GONE
         }
 
@@ -204,7 +205,7 @@ class IslandOverlayService : Service() {
         leftBox.addView(leftBadgeText)
 
         val cameraGap = Space(this).apply {
-            layoutParams = LinearLayout.LayoutParams(cameraHoleWidth, dp(22))
+            layoutParams = LinearLayout.LayoutParams(cameraHoleWidth, dp(24))
         }
 
         val rightBox = LinearLayout(this).apply {
@@ -354,7 +355,6 @@ class IslandOverlayService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         }
 
-        // Clean flags without FLAG_NOT_TOUCH_MODAL so CMF/Nothing OS routes cutout touches directly here
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -364,7 +364,7 @@ class IslandOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(5)
+            y = dp(4)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
