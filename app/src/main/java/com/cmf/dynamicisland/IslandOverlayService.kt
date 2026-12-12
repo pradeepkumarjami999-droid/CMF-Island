@@ -302,7 +302,6 @@ class IslandOverlayService : Service() {
         rootContainer.addView(compactRow)
         rootContainer.addView(expandedCard)
 
-        // Handles Tap (Expand/Collapse), Horizontal Swipe (Dismiss to side), and Outside Tap
         var downRawX = 0f
         var isSwiping = false
 
@@ -333,14 +332,11 @@ class IslandOverlayService : Service() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     val deltaX = event.rawX - downRawX
                     if (isSwiping && abs(deltaX) > dp(45)) {
-                        // Swipe away smoothly to left or right
                         val direction = if (deltaX > 0) 1f else -1f
                         swipeDismiss(direction)
                     } else if (isSwiping) {
-                        // Snap back to center if swipe was too short
                         v.animate().translationX(0f).alpha(1f).setDuration(180).start()
                     } else {
-                        // Normal Tap -> Expand or Collapse
                         v.translationX = 0f
                         if (alertTitle != null) {
                             handler.removeCallbacks(clearAlertRunnable)
@@ -588,6 +584,19 @@ class IslandOverlayService : Service() {
             .setSmallIcon(android.R.drawable.ic_menu_manage)
             .build()
         startForeground(1, notification)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "com.cmf.dynamicisland.ACTION_SHOW_ALERT") {
+            val type = intent.getStringExtra("type") ?: "MSG"
+            val title = intent.getStringExtra("title") ?: ""
+            val text = intent.getStringExtra("text") ?: ""
+            if (title.isNotEmpty()) {
+                val duration = if (type == "CALL") 7000L else 4500L
+                triggerTransientAlert(type, title, text, duration)
+            }
+        }
+        return START_STICKY
     }
 
     override fun onDestroy() {
