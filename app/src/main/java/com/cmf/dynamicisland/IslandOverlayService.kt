@@ -1,6 +1,5 @@
 package com.cmf.dynamicisland
 
-import android.animation.LayoutTransition
 import android.animation.ObjectAnimator
 import android.animation.PropertyValuesHolder
 import android.app.Notification
@@ -43,13 +42,11 @@ class IslandOverlayService : Service() {
     private lateinit var rootContainer: LinearLayout
     private lateinit var pillBackground: GradientDrawable
 
-    // Compact Row (Left Icon + Camera Gap + Right Waveform/Badge)
     private lateinit var compactRow: LinearLayout
     private lateinit var leftIcon: ImageView
     private lateinit var leftBadgeText: TextView
     private lateinit var rightWaveform: TextView
 
-    // Expanded Card (Apple Music / Alert Card)
     private lateinit var expandedCard: LinearLayout
     private lateinit var expandedArt: ImageView
     private lateinit var expandedTitle: TextView
@@ -78,23 +75,18 @@ class IslandOverlayService : Service() {
     private val waveRunnable = object : Runnable {
         override fun run() {
             val isPlaying = activeController?.playbackState?.state == PlaybackState.STATE_PLAYING
-            if (isVisible && isPlaying && alertTitle == null) {
+            if (isVisible && isPlaying && alertTitle == null && !isExpanded) {
                 val frames = arrayOf("ılılı", "lılıl", "ıliıl", "lııli")
                 rightWaveform.text = frames[waveTick % frames.size]
                 waveTick++
-                handler.postDelayed(this, 320)
+                handler.postDelayed(this, 350)
             }
         }
     }
 
     private val mediaCallback = object : MediaController.Callback() {
-        override fun onPlaybackStateChanged(state: PlaybackState?) {
-            renderIsland()
-        }
-
-        override fun onMetadataChanged(metadata: MediaMetadata?) {
-            renderIsland()
-        }
+        override fun onPlaybackStateChanged(state: PlaybackState?) = renderIsland()
+        override fun onMetadataChanged(metadata: MediaMetadata?) = renderIsland()
     }
 
     private val batteryReceiver = object : BroadcastReceiver() {
@@ -104,7 +96,6 @@ class IslandOverlayService : Service() {
                              status == BatteryManager.BATTERY_STATUS_FULL
             val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
 
-            // Apple behavior: Show charging pill briefly when plugged in (or low battery <= 20%)
             if (isCharging && !wasCharging && level >= 0) {
                 triggerTransientAlert("CHARGING", "Charging", "$level%", 3800)
             } else if (!isCharging && level in 1..20 && wasCharging) {
@@ -139,79 +130,86 @@ class IslandOverlayService : Service() {
         startForegroundNotification()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
         pillBackground = GradientDrawable().apply {
             setColor(Color.BLACK)
-            cornerRadius = 100f
-            setStroke(1, Color.parseColor("#262626"))
-        }
-
-        val transition = LayoutTransition().apply {
-            enableTransitionType(LayoutTransition.CHANGING)
-            setDuration(360)
-            setInterpolator(LayoutTransition.CHANGING, OvershootInterpolator(1.08f))
-            setInterpolator(LayoutTransition.APPEARING, OvershootInterpolator(1.15f))
-            setInterpolator(LayoutTransition.DISAPPEARING, AccelerateInterpolator())
+            cornerRadius = dp(32).toFloat()
+            setStroke(dp(1), Color.parseColor("#2E2E2E"))
         }
 
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = pillBackground
-            setPadding(28, 12, 28, 12)
-            layoutTransition = transition
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             visibility = View.GONE
-            scaleX = 0.6f
-            scaleY = 0.6f
-            alpha = 0f
+            isClickable = true
+            isFocusable = true
         }
 
-        // 1. COMPACT PILL ROW (Left side of camera | Camera Space | Right side of camera)
+        val sideWidth = dp(64)
+        val cameraHoleWidth = dp(28)
+
         compactRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
+        val leftBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(sideWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+
         leftIcon = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(42, 42)
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18))
             scaleType = ImageView.ScaleType.CENTER_CROP
         }
 
         leftBadgeText = TextView(this).apply {
-            textSize = 12f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            setPadding(10, 0, 0, 0)
+            setPadding(dp(4), 0, 0, 0)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = 130
         }
 
-        // Center gap for CMF Phone 1 punch-hole camera
+        leftBox.addView(leftIcon)
+        leftBox.addView(leftBadgeText)
+
         val cameraGap = Space(this).apply {
-            layoutParams = LinearLayout.LayoutParams(68, 1)
+            layoutParams = LinearLayout.LayoutParams(cameraHoleWidth, dp(22))
+        }
+
+        val rightBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(sideWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
         rightWaveform = TextView(this).apply {
             text = "ılılı"
-            textSize = 12f
+            textSize = 11f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#FF6B6B"))
             gravity = Gravity.END
-            setPadding(8, 0, 4, 0)
         }
 
-        compactRow.addView(leftIcon)
-        compactRow.addView(leftBadgeText)
-        compactRow.addView(cameraGap)
-        compactRow.addView(rightWaveform)
+        rightBox.addView(rightWaveform)
 
-        // 2. EXPANDED CARD (Apple Dynamic Island Expanded View)
+        compactRow.addView(leftBox)
+        compactRow.addView(cameraGap)
+        compactRow.addView(rightBox)
+
         expandedCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             visibility = View.GONE
-            setPadding(16, 28, 16, 14)
-            minimumWidth = 640
+            setPadding(dp(10), dp(22), dp(10), dp(8))
+            minimumWidth = dp(260)
         }
 
         val infoRow = LinearLayout(this).apply {
@@ -224,8 +222,8 @@ class IslandOverlayService : Service() {
         }
 
         expandedArt = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(96, 96).apply {
-                setMargins(0, 0, 24, 0)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                setMargins(0, 0, dp(10), 0)
             }
             scaleType = ImageView.ScaleType.CENTER_CROP
         }
@@ -236,7 +234,7 @@ class IslandOverlayService : Service() {
         }
 
         expandedTitle = TextView(this).apply {
-            textSize = 15f
+            textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             maxLines = 1
@@ -244,11 +242,11 @@ class IslandOverlayService : Service() {
         }
 
         expandedSubtitle = TextView(this).apply {
-            textSize = 13f
-            setTextColor(Color.parseColor("#A0A0A0"))
+            textSize = 12f
+            setTextColor(Color.parseColor("#B0B0B0"))
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, 4, 0, 0)
+            setPadding(0, dp(2), 0, 0)
         }
 
         textStack.addView(expandedTitle)
@@ -259,20 +257,16 @@ class IslandOverlayService : Service() {
         controlsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(0, 20, 0, 4)
+            setPadding(0, dp(8), 0, 0)
         }
 
-        val btnPrev = createControlBtn("⏮") { activeController?.transportControls?.skipToPrevious() }
-        val btnPlay = createControlBtn("⏯") {
+        controlsRow.addView(createControlBtn("⏮", dp(18)) { activeController?.transportControls?.skipToPrevious() })
+        controlsRow.addView(createControlBtn("⏯", dp(18)) {
             val state = activeController?.playbackState?.state
             if (state == PlaybackState.STATE_PLAYING) activeController?.transportControls?.pause()
             else activeController?.transportControls?.play()
-        }
-        val btnNext = createControlBtn("⏭") { activeController?.transportControls?.skipToNext() }
-
-        controlsRow.addView(btnPrev)
-        controlsRow.addView(btnPlay)
-        controlsRow.addView(btnNext)
+        })
+        controlsRow.addView(createControlBtn("⏭", dp(18)) { activeController?.transportControls?.skipToNext() })
 
         expandedCard.addView(infoRow)
         expandedCard.addView(controlsRow)
@@ -286,6 +280,7 @@ class IslandOverlayService : Service() {
                 clearAlertRunnable.run()
             } else {
                 isExpanded = !isExpanded
+                animateMorph()
                 renderIsland()
             }
         }
@@ -300,7 +295,7 @@ class IslandOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = 8
+            y = dp(6)
         }
 
         windowManager.addView(rootContainer, params)
@@ -316,22 +311,34 @@ class IslandOverlayService : Service() {
         setupMediaListener()
     }
 
-    private fun createControlBtn(symbol: String, action: () -> Unit): TextView {
+    private fun animateMorph() {
+        rootContainer.pivotX = rootContainer.width / 2f
+        rootContainer.pivotY = 0f
+        val sx = PropertyValuesHolder.ofFloat(View.SCALE_X, 0.9f, 1.0f)
+        val sy = PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.9f, 1.0f)
+        ObjectAnimator.ofPropertyValuesHolder(rootContainer, sx, sy).apply {
+            duration = 260
+            interpolator = OvershootInterpolator(1.2f)
+            start()
+        }
+    }
+
+    private fun createControlBtn(symbol: String, pad: Int, action: () -> Unit): TextView {
         return TextView(this).apply {
             text = symbol
-            textSize = 22f
+            textSize = 20f
             setTextColor(Color.WHITE)
-            setPadding(44, 10, 44, 10)
+            setPadding(pad, pad / 3, pad, pad / 3)
             setOnClickListener { action() }
         }
     }
 
     private fun renderIsland() {
+        val density = resources.displayMetrics.density
         val isPlaying = activeController?.playbackState?.state == PlaybackState.STATE_PLAYING
 
         if (alertTitle != null) {
-            // Transient Alert (WhatsApp / Call / Charging / Timer)
-            pillBackground.cornerRadius = 72f
+            pillBackground.cornerRadius = 24f * density
             compactRow.visibility = View.GONE
             expandedCard.visibility = View.VISIBLE
             controlsRow.visibility = View.GONE
@@ -367,8 +374,7 @@ class IslandOverlayService : Service() {
                 ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
 
             if (isExpanded) {
-                // Expanded Apple Music Card
-                pillBackground.cornerRadius = 76f
+                pillBackground.cornerRadius = 26f * density
                 compactRow.visibility = View.GONE
                 expandedCard.visibility = View.VISIBLE
                 controlsRow.visibility = View.VISIBLE
@@ -376,24 +382,16 @@ class IslandOverlayService : Service() {
                 expandedTitle.setTextColor(Color.WHITE)
                 expandedSubtitle.text = artist
                 expandedSubtitle.visibility = View.VISIBLE
-                if (art != null) {
-                    expandedArt.setImageBitmap(art)
-                    expandedArt.visibility = View.VISIBLE
-                } else {
-                    expandedArt.setImageResource(android.R.drawable.ic_media_play)
-                    expandedArt.visibility = View.VISIBLE
-                }
+                if (art != null) expandedArt.setImageBitmap(art)
+                else expandedArt.setImageResource(android.R.drawable.ic_media_play)
+                expandedArt.visibility = View.VISIBLE
             } else {
-                // Compact Apple Pill wrapping around camera
-                pillBackground.cornerRadius = 100f
+                pillBackground.cornerRadius = 32f * density
                 expandedCard.visibility = View.GONE
                 compactRow.visibility = View.VISIBLE
                 leftBadgeText.text = songTitle
-                if (art != null) {
-                    leftIcon.setImageBitmap(art)
-                } else {
-                    leftIcon.setImageResource(android.R.drawable.ic_media_play)
-                }
+                if (art != null) leftIcon.setImageBitmap(art)
+                else leftIcon.setImageResource(android.R.drawable.ic_media_play)
                 handler.removeCallbacks(waveRunnable)
                 handler.post(waveRunnable)
             }
@@ -415,8 +413,8 @@ class IslandOverlayService : Service() {
         val alpha = PropertyValuesHolder.ofFloat(View.ALPHA, 0f, 1f)
 
         ObjectAnimator.ofPropertyValuesHolder(rootContainer, scaleX, scaleY, alpha).apply {
-            duration = 380
-            interpolator = OvershootInterpolator(1.22f)
+            duration = 360
+            interpolator = OvershootInterpolator(1.2f)
             start()
         }
     }
@@ -432,7 +430,7 @@ class IslandOverlayService : Service() {
         val alpha = PropertyValuesHolder.ofFloat(View.ALPHA, 1f, 0f)
 
         ObjectAnimator.ofPropertyValuesHolder(rootContainer, scaleX, scaleY, alpha).apply {
-            duration = 250
+            duration = 240
             interpolator = AccelerateInterpolator()
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
@@ -448,11 +446,8 @@ class IslandOverlayService : Service() {
             val sessionManager = getSystemService(MEDIA_SESSION_SERVICE) as MediaSessionManager
             val componentName = ComponentName(this, NotificationListener::class.java)
             bindController(sessionManager.getActiveSessions(componentName))
-
-            sessionManager.addOnActiveSessionsChangedListener({ list ->
-                bindController(list)
-            }, componentName)
-        } catch (e: Exception) {
+            sessionManager.addOnActiveSessionsChangedListener({ list -> bindController(list) }, componentName)
+        } catch (_: Exception) {
             renderIsland()
         }
     }
