@@ -67,6 +67,7 @@ class IslandOverlayService : Service() {
     private lateinit var windowHost: FrameLayout
     private lateinit var rootContainer: LinearLayout
     private lateinit var pillBackground: GradientDrawable
+    private lateinit var windowParams: WindowManager.LayoutParams
 
     private lateinit var compactRow: LinearLayout
     private lateinit var leftIcon: ImageView
@@ -188,7 +189,6 @@ class IslandOverlayService : Service() {
                     upsertItem(IslandItem("MSG_$type", type, title, text, pkg, expiresAt = expiry))
                 }
                 "com.cmf.dynamicisland.FOREGROUND_CHANGED" -> {
-                    // Auto-remove message alert if user opened that exact app
                     val fg = IslandAccessibilityService.currentForegroundPackage
                     if (fg.isNotEmpty()) {
                         items.removeAll { it.sourcePkg.isNotEmpty() && fg.contains(it.sourcePkg) }
@@ -196,7 +196,7 @@ class IslandOverlayService : Service() {
                     renderIsland(animateBounds = false)
                 }
                 "com.cmf.dynamicisland.UPDATE_STYLE" -> {
-                    applyBackgroundTransparency()
+                    applyGlassStyle()
                 }
             }
         }
@@ -230,11 +230,24 @@ class IslandOverlayService : Service() {
         }
     }
 
-    private fun applyBackgroundTransparency() {
+    // Apple Liquid Glass styling: frosted gradient + specular highlight rim + real behind-blur
+    private fun applyGlassStyle() {
+        val density = resources.displayMetrics.density
         val prefs = getSharedPreferences("island_prefs", Context.MODE_PRIVATE)
-        val alpha = prefs.getInt("bg_alpha", 255).coerceIn(55, 255)
-        pillBackground.setColor(Color.argb(alpha, 0, 0, 0))
-        pillBackground.setStroke((1 * resources.displayMetrics.density).toInt(), Color.argb((alpha * 0.45f).toInt(), 90, 90, 90))
+        // Default 175 (~68% dark smoked glass) so wallpaper colors softly glow through
+        val alpha = prefs.getInt("bg_alpha", 175).coerceIn(75, 245)
+
+        val topSheen = Color.argb((alpha * 0.88f).toInt(), 28, 30, 36)
+        val midGlass = Color.argb(alpha, 12, 13, 16)
+        val bottomDepth = Color.argb((alpha * 0.96f).toInt(), 6, 7, 9)
+
+        pillBackground.orientation = GradientDrawable.Orientation.TOP_BOTTOM
+        pillBackground.colors = intArrayOf(topSheen, midGlass, bottomDepth)
+        // Crisp luminous Apple glass rim
+        pillBackground.setStroke(
+            (1.2f * density).toInt().coerceAtLeast(1),
+            Color.argb(115, 255, 255, 255)
+        )
     }
 
     override fun onCreate() {
@@ -244,7 +257,6 @@ class IslandOverlayService : Service() {
         val accService = IslandAccessibilityService.instance
         windowManager = (accService?.getSystemService(WINDOW_SERVICE) ?: getSystemService(WINDOW_SERVICE)) as WindowManager
 
-        // Collapse expanded island when user taps anywhere else on screen
         IslandAccessibilityService.onScreenTouchedOutside = {
             handler.post {
                 if (isExpanded) {
@@ -274,12 +286,13 @@ class IslandOverlayService : Service() {
         pillBackground = GradientDrawable().apply {
             cornerRadius = dp(36).toFloat()
         }
-        applyBackgroundTransparency()
+        applyGlassStyle()
 
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = pillBackground
+            elevation = dp(10).toFloat()
             setPadding(dp(15), dp(10), dp(15), dp(10))
             minimumHeight = dp(42)
             layoutParams = FrameLayout.LayoutParams(
@@ -312,6 +325,7 @@ class IslandOverlayService : Service() {
             textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
+            setShadowLayer(4f, 0f, 1f, Color.argb(160, 0, 0, 0))
             setPadding(dp(6), 0, 0, 0)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -330,11 +344,11 @@ class IslandOverlayService : Service() {
             layoutParams = LinearLayout.LayoutParams(sideWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
-        // Clean status label without red waveform lines
         rightBadgeText = TextView(this).apply {
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#B0B0B0"))
+            setTextColor(Color.parseColor("#E4E4E7"))
+            setShadowLayer(4f, 0f, 1f, Color.argb(160, 0, 0, 0))
             gravity = Gravity.END
             maxLines = 1
         }
@@ -390,7 +404,6 @@ class IslandOverlayService : Service() {
                     val deltaX = event.rawX - downRawX
                     val visibleList = getVisibleItems()
                     if (isSwiping && abs(deltaX) > dp(40)) {
-                        // Swipe switches between WhatsApp, Songs, Torch inside the island!
                         if (visibleList.size > 1) {
                             activeIndex = if (deltaX < 0) {
                                 (activeIndex + 1) % visibleList.size
@@ -399,7 +412,6 @@ class IslandOverlayService : Service() {
                             }
                             renderIsland(animateBounds = true)
                         } else if (visibleList.size == 1) {
-                            // Single item swipe dismisses it
                             removeItem(visibleList[0])
                         }
                     } else if (!isSwiping) {
@@ -419,14 +431,22 @@ class IslandOverlayService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         }
 
-        val params = WindowManager.LayoutParams(
+        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+
+        val finalFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            baseFlags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+        } else {
+            baseFlags
+        }
+
+        windowParams = WindowManager.LayoutParams(
             dp(355),
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            finalFlags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -434,9 +454,12 @@ class IslandOverlayService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                blurBehindRadius = dp(24)
+            }
         }
 
-        windowManager.addView(windowHost, params)
+        windowManager.addView(windowHost, windowParams)
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
         val btFilter = IntentFilter().apply {
@@ -462,7 +485,6 @@ class IslandOverlayService : Service() {
 
     private fun getVisibleItems(): List<IslandItem> {
         val fg = IslandAccessibilityService.currentForegroundPackage
-        // Hide an item while its own app is open in foreground; show automatically when minimized!
         return items.filter { item ->
             item.sourcePkg.isEmpty() || fg.isEmpty() || !fg.contains(item.sourcePkg)
         }
@@ -540,14 +562,13 @@ class IslandOverlayService : Service() {
             expandedStackContainer.visibility = View.VISIBLE
             expandedStackContainer.removeAllViews()
 
-            // Show ALL active items (WhatsApp, Songs, Torch) inside expanded Island
             visibleList.forEachIndexed { idx, item ->
                 if (idx > 0) {
                     val divider = View(this).apply {
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
                         ).apply { setMargins(0, dp(8), 0, dp(8)) }
-                        setBackgroundColor(Color.parseColor("#2A2A2A"))
+                        setBackgroundColor(Color.argb(60, 255, 255, 255))
                     }
                     expandedStackContainer.addView(divider)
                 }
@@ -596,9 +617,9 @@ class IslandOverlayService : Service() {
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(
                         when (item.type) {
-                            "WHATSAPP" -> Color.parseColor("#25D366")
-                            "TELEGRAM" -> Color.parseColor("#2AABEE")
-                            "INSTAGRAM" -> Color.parseColor("#E1306C")
+                            "WHATSAPP" -> Color.parseColor("#4ADE80")
+                            "TELEGRAM" -> Color.parseColor("#38BDF8")
+                            "INSTAGRAM" -> Color.parseColor("#F472B6")
                             "TORCH" -> Color.parseColor("#FACC15")
                             else -> Color.WHITE
                         }
@@ -610,7 +631,7 @@ class IslandOverlayService : Service() {
                 val subTv = TextView(this).apply {
                     text = item.subtitle
                     textSize = 12.5f
-                    setTextColor(Color.parseColor("#B8B8B8"))
+                    setTextColor(Color.parseColor("#D4D4D8"))
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                 }
@@ -618,11 +639,10 @@ class IslandOverlayService : Service() {
                 textCol.addView(titleTv)
                 textCol.addView(subTv)
 
-                // Dismiss "✕" button for each item ("vaddu anukunte povaali")
                 val closeBtn = TextView(this).apply {
                     text = "✕"
                     textSize = 16f
-                    setTextColor(Color.parseColor("#999999"))
+                    setTextColor(Color.parseColor("#D4D4D8"))
                     setPadding(dp(12), dp(6), dp(6), dp(6))
                     setOnClickListener { removeItem(item) }
                 }
@@ -669,7 +689,6 @@ class IslandOverlayService : Service() {
             }
 
             leftBadgeText.text = current.title
-            // Clean right badge without red lines; shows "+1" if multiple items are stacked inside
             rightBadgeText.text = if (visibleList.size > 1) {
                 "+${visibleList.size - 1}"
             } else {
@@ -684,11 +703,11 @@ class IslandOverlayService : Service() {
             }
             rightBadgeText.setTextColor(
                 when (current.type) {
-                    "WHATSAPP" -> Color.parseColor("#25D366")
-                    "TELEGRAM" -> Color.parseColor("#2AABEE")
-                    "INSTAGRAM" -> Color.parseColor("#E1306C")
+                    "WHATSAPP" -> Color.parseColor("#4ADE80")
+                    "TELEGRAM" -> Color.parseColor("#38BDF8")
+                    "INSTAGRAM" -> Color.parseColor("#F472B6")
                     "TORCH" -> Color.parseColor("#FACC15")
-                    else -> Color.parseColor("#A1A1AA")
+                    else -> Color.parseColor("#E4E4E7")
                 }
             )
         }
