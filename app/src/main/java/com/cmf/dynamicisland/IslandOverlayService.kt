@@ -42,7 +42,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
-import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -304,8 +304,11 @@ class IslandOverlayService : Service() {
         fun dp(v: Int): Int = (v * density).toInt()
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
+        // Full-width transparent host prevents clipping & vertical jerk during horizontal swipe
         windowHost = FrameLayout(this).apply {
             visibility = View.GONE
+            clipChildren = false
+            clipToPadding = false
         }
 
         pillBackground = GradientDrawable().apply {
@@ -409,56 +412,68 @@ class IslandOverlayService : Service() {
                     true
                 }
                 MotionEvent.ACTION_DOWN -> {
+                    v.animate().cancel()
                     downRawX = event.rawX
                     isSwiping = false
-                    v.animate().scaleX(0.95f).scaleY(0.95f).setDuration(85).start()
+                    v.pivotX = v.width / 2f
+                    v.pivotY = v.height / 2f
+                    v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(80).start()
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val deltaX = event.rawX - downRawX
                     if (abs(deltaX) > touchSlop) {
-                        isSwiping = true
-                        v.scaleX = 1f
-                        v.scaleY = 1f
-                        v.translationX = deltaX * 0.85f
-                        v.alpha = (1f - (abs(deltaX) / dp(220))).coerceIn(0.35f, 1f)
+                        if (!isSwiping) {
+                            v.animate().cancel()
+                            v.scaleX = 1f
+                            v.scaleY = 1f
+                            v.translationY = 0f
+                            isSwiping = true
+                        }
+                        // Pure horizontal 1:1 finger tracking without vertical drift
+                        v.translationX = deltaX
+                        v.alpha = (1f - (abs(deltaX) / dp(260))).coerceIn(0.25f, 1f)
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.animate().cancel()
                     val deltaX = event.rawX - downRawX
                     val visibleList = getVisibleItems()
-                    if (isSwiping && abs(deltaX) > dp(42)) {
+                    if (isSwiping && abs(deltaX) > dp(36)) {
                         val dir = if (deltaX > 0) 1f else -1f
                         if (visibleList.size > 1) {
+                            // Glide out to side and spring in next item smoothly
                             v.animate()
-                                .translationX(dir * dp(90))
+                                .translationX(dir * dp(150))
                                 .alpha(0f)
-                                .setDuration(130)
+                                .setDuration(150)
+                                .setInterpolator(DecelerateInterpolator())
                                 .withEndAction {
                                     activeIndex = if (deltaX < 0) {
                                         (activeIndex + 1) % visibleList.size
                                     } else {
                                         (activeIndex - 1 + visibleList.size) % visibleList.size
                                     }
-                                    v.translationX = -dir * dp(70)
+                                    v.translationX = -dir * dp(120)
                                     renderIsland(animateBounds = false)
                                     v.animate()
                                         .translationX(0f)
                                         .alpha(1f)
                                         .scaleX(1f)
                                         .scaleY(1f)
-                                        .setDuration(220)
-                                        .setInterpolator(OvershootInterpolator(1.3f))
+                                        .setDuration(260)
+                                        .setInterpolator(OvershootInterpolator(1.1f))
                                         .start()
                                 }
                                 .start()
                         } else if (visibleList.size == 1) {
+                            // Glide cleanly off-screen without vertical jerk
                             v.animate()
-                                .translationX(dir * dp(220))
+                                .translationX(dir * dp(320))
                                 .alpha(0f)
-                                .setDuration(190)
-                                .setInterpolator(AccelerateInterpolator())
+                                .setDuration(220)
+                                .setInterpolator(DecelerateInterpolator())
                                 .withEndAction {
                                     v.translationX = 0f
                                     v.alpha = 1f
@@ -471,16 +486,20 @@ class IslandOverlayService : Service() {
                             v.animate().translationX(0f).alpha(1f).scaleX(1f).scaleY(1f).setDuration(180).start()
                         }
                     } else if (isSwiping) {
+                        // Gentle spring back to center if swipe was short
                         v.animate()
                             .translationX(0f)
                             .alpha(1f)
                             .scaleX(1f)
                             .scaleY(1f)
-                            .setDuration(220)
-                            .setInterpolator(OvershootInterpolator(1.4f))
+                            .setDuration(240)
+                            .setInterpolator(OvershootInterpolator(1.2f))
                             .start()
                     } else {
-                        v.animate().scaleX(1f).scaleY(1f).translationX(0f).alpha(1f).setDuration(120).start()
+                        v.scaleX = 1f
+                        v.scaleY = 1f
+                        v.translationX = 0f
+                        v.alpha = 1f
                         isExpanded = !isExpanded
                         renderIsland(animateBounds = true)
                     }
@@ -491,11 +510,7 @@ class IslandOverlayService : Service() {
             }
         }
 
-        val overlayType = if (accService != null) {
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-        } else {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        }
+        val overlayType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
 
         val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -509,7 +524,7 @@ class IslandOverlayService : Service() {
         }
 
         windowParams = WindowManager.LayoutParams(
-            dp(355),
+            WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType,
             finalFlags,
@@ -833,6 +848,7 @@ class IslandOverlayService : Service() {
     private fun animateShow() {
         rootContainer.animate().cancel()
         rootContainer.translationX = 0f
+        rootContainer.translationY = 0f
         rootContainer.alpha = 1f
         windowHost.visibility = View.VISIBLE
 
@@ -863,7 +879,7 @@ class IslandOverlayService : Service() {
 
         ObjectAnimator.ofPropertyValuesHolder(rootContainer, scaleX, scaleY, alpha).apply {
             duration = 240
-            interpolator = AccelerateInterpolator()
+            interpolator = DecelerateInterpolator()
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
                     if (!isVisible) windowHost.visibility = View.GONE
