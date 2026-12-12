@@ -151,8 +151,8 @@ class IslandOverlayService : Service() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = pillBackground
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            minimumHeight = dp(38)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            minimumHeight = dp(34)
             visibility = View.GONE
             isClickable = true
             isFocusable = true
@@ -217,7 +217,7 @@ class IslandOverlayService : Service() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             visibility = View.GONE
-            setPadding(dp(10), dp(18), dp(10), dp(8))
+            setPadding(dp(10), dp(22), dp(10), dp(8))
             minimumWidth = dp(260)
         }
 
@@ -303,7 +303,6 @@ class IslandOverlayService : Service() {
         rootContainer.setOnClickListener(toggleListener)
         compactRow.setOnClickListener(toggleListener)
 
-        // Collapse automatically when tapping anywhere outside the expanded card
         rootContainer.setOnTouchListener { _, event ->
             if (event.action == MotionEvent.ACTION_OUTSIDE && isExpanded && alertTitle == null) {
                 isExpanded = false
@@ -321,11 +320,12 @@ class IslandOverlayService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(10)
+            y = dp(5)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
