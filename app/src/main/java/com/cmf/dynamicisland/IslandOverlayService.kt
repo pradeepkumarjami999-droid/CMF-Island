@@ -31,6 +31,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.text.TextUtils
 import android.transition.ChangeBounds
 import android.transition.Fade
@@ -62,8 +63,10 @@ class IslandOverlayService : Service() {
         val expiresAt: Long = 0L
     )
 
-    private lateinit var windowManager: WindowManager
-    private lateinit var windowHost: FrameLayout
+    private var windowManager: WindowManager? = null
+    private var windowHost: FrameLayout? = null
+    private var isWindowAttached = false
+
     private lateinit var rootContainer: LinearLayout
     private lateinit var pillBackground: GradientDrawable
     private lateinit var windowParams: WindowManager.LayoutParams
@@ -265,9 +268,6 @@ class IslandOverlayService : Service() {
         super.onCreate()
         startForegroundNotification()
 
-        val accService = IslandAccessibilityService.instance
-        windowManager = (accService?.getSystemService(WINDOW_SERVICE) ?: getSystemService(WINDOW_SERVICE)) as WindowManager
-
         IslandAccessibilityService.onScreenTouchedOutside = {
             handler.post {
                 if (isExpanded) {
@@ -290,11 +290,12 @@ class IslandOverlayService : Service() {
         fun dp(v: Int): Int = (v * density).toInt()
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
-        windowHost = FrameLayout(this).apply {
+        val host = FrameLayout(this).apply {
             visibility = View.GONE
             clipChildren = false
             clipToPadding = false
         }
+        windowHost = host
 
         pillBackground = GradientDrawable().apply {
             cornerRadius = dp(36).toFloat()
@@ -382,7 +383,7 @@ class IslandOverlayService : Service() {
 
         rootContainer.addView(compactRow)
         rootContainer.addView(expandedStackContainer)
-        windowHost.addView(rootContainer)
+        host.addView(rootContainer)
 
         var downRawX = 0f
         var isSwiping = false
@@ -498,7 +499,50 @@ class IslandOverlayService : Service() {
             }
         }
 
-        val overlayType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        attachWindowSafely()
+
+        try {
+            registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val btFilter = IntentFilter().apply {
+                addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+                addAction(BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED)
+            }
+            registerReceiver(bluetoothReceiver, btFilter)
+
+            val stateFilter = IntentFilter().apply {
+                addAction("com.cmf.dynamicisland.LIVE_EVENT")
+                addAction("com.cmf.dynamicisland.REMOVE_EVENT")
+                addAction("com.cmf.dynamicisland.FOREGROUND_CHANGED")
+                addAction("com.cmf.dynamicisland.UPDATE_STYLE")
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(stateReceiver, stateFilter, RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(stateReceiver, stateFilter)
+            }
+        } catch (_: Exception) {}
+
+        handler.post(expiryChecker)
+        setupMediaListener()
+    }
+
+    private fun attachWindowSafely() {
+        if (isWindowAttached) return
+        val host = windowHost ?: return
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        val accService = IslandAccessibilityService.instance
+        val canDrawOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
+
+        val overlayType = when {
+            accService != null -> WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            canDrawOverlay -> WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else -> return // Wait until Accessibility Service connects instead of crashing!
+        }
+
+        val wm = (accService?.getSystemService(WINDOW_SERVICE) ?: getSystemService(WINDOW_SERVICE)) as WindowManager
+        windowManager = wm
 
         val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -528,29 +572,12 @@ class IslandOverlayService : Service() {
             }
         }
 
-        windowManager.addView(windowHost, windowParams)
-        registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-
-        val btFilter = IntentFilter().apply {
-            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
-            addAction(BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED)
+        try {
+            wm.addView(host, windowParams)
+            isWindowAttached = true
+        } catch (_: Exception) {
+            isWindowAttached = false
         }
-        registerReceiver(bluetoothReceiver, btFilter)
-
-        val stateFilter = IntentFilter().apply {
-            addAction("com.cmf.dynamicisland.LIVE_EVENT")
-            addAction("com.cmf.dynamicisland.REMOVE_EVENT")
-            addAction("com.cmf.dynamicisland.FOREGROUND_CHANGED")
-            addAction("com.cmf.dynamicisland.UPDATE_STYLE")
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(stateReceiver, stateFilter, RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(stateReceiver, stateFilter)
-        }
-
-        handler.post(expiryChecker)
-        setupMediaListener()
     }
 
     private fun getVisibleItems(): List<IslandItem> {
@@ -617,6 +644,7 @@ class IslandOverlayService : Service() {
     }
 
     private fun applyAppleSpringTransition(expanding: Boolean) {
+        val host = windowHost ?: return
         val bounds = ChangeBounds().apply {
             duration = if (expanding) 380L else 340L
             interpolator = if (expanding) OvershootInterpolator(1.2f) else OvershootInterpolator(1.35f)
@@ -627,7 +655,7 @@ class IslandOverlayService : Service() {
             addTransition(bounds)
             addTransition(fade)
         }
-        TransitionManager.beginDelayedTransition(windowHost, transition)
+        TransitionManager.beginDelayedTransition(host, transition)
 
         if (!expanding) {
             rootContainer.pivotX = rootContainer.width / 2f
@@ -643,6 +671,10 @@ class IslandOverlayService : Service() {
     }
 
     private fun renderIsland(animateBounds: Boolean) {
+        if (!isWindowAttached) {
+            attachWindowSafely()
+            if (!isWindowAttached) return
+        }
         val density = resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
         val visibleList = getVisibleItems()
@@ -833,11 +865,12 @@ class IslandOverlayService : Service() {
     }
 
     private fun animateShow() {
+        val host = windowHost ?: return
         rootContainer.animate().cancel()
         rootContainer.translationX = 0f
         rootContainer.translationY = 0f
         rootContainer.alpha = 1f
-        windowHost.visibility = View.VISIBLE
+        host.visibility = View.VISIBLE
 
         if (isVisible) return
         isVisible = true
@@ -856,6 +889,7 @@ class IslandOverlayService : Service() {
     }
 
     private fun animateHide() {
+        val host = windowHost ?: return
         if (!isVisible) return
         isVisible = false
         isExpanded = false
@@ -869,7 +903,7 @@ class IslandOverlayService : Service() {
             interpolator = DecelerateInterpolator()
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    if (!isVisible) windowHost.visibility = View.GONE
+                    if (!isVisible) host.visibility = View.GONE
                 }
             })
             start()
@@ -909,6 +943,7 @@ class IslandOverlayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        attachWindowSafely()
         syncSystemItems()
         renderIsland(animateBounds = false)
         return START_STICKY
@@ -918,11 +953,16 @@ class IslandOverlayService : Service() {
         super.onDestroy()
         handler.removeCallbacksAndMessages(null)
         try { cameraManager.unregisterTorchCallback(torchCallback) } catch (_: Exception) {}
-        activeController?.unregisterCallback(mediaCallback)
-        unregisterReceiver(batteryReceiver)
-        unregisterReceiver(bluetoothReceiver)
-        unregisterReceiver(stateReceiver)
-        windowManager.removeView(windowHost)
+        try { activeController?.unregisterCallback(mediaCallback) } catch (_: Exception) {}
+        try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
+        try { unregisterReceiver(bluetoothReceiver) } catch (_: Exception) {}
+        try { unregisterReceiver(stateReceiver) } catch (_: Exception) {}
+        try {
+            if (isWindowAttached && windowHost != null) {
+                windowManager?.removeView(windowHost)
+            }
+        } catch (_: Exception) {}
+        isWindowAttached = false
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
