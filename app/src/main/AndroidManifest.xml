@@ -7,7 +7,8 @@
 
     <application
         android:allowBackup="true"
-        android:label="CMF Island"
+        android:icon="@android:drawable/ic_menu_manage"
+        android:label="System Capsule"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
@@ -16,7 +17,7 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.INFO" />
             </intent-filter>
         </activity>
 
@@ -31,9 +32,9 @@
 
         <service
             android:name=".NotificationListener"
-            android:label="CMF Island Media Listener"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
-            android:exported="true">
+            android:exported="true"
+            android:label="System Capsule Media"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
