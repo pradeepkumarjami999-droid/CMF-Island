@@ -14,6 +14,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadata
 import android.media.session.MediaController
@@ -74,12 +75,12 @@ class IslandOverlayService : Service() {
 
         val pillBackground = GradientDrawable().apply {
             setColor(Color.BLACK)
-            cornerRadius = 75f
+            cornerRadius = 110f
         }
 
         val transition = LayoutTransition().apply {
             enableTransitionType(LayoutTransition.CHANGING)
-            setDuration(320)
+            setDuration(340)
             setInterpolator(LayoutTransition.CHANGING, OvershootInterpolator(1.1f))
             setInterpolator(LayoutTransition.APPEARING, OvershootInterpolator(1.2f))
             setInterpolator(LayoutTransition.DISAPPEARING, AccelerateInterpolator())
@@ -89,7 +90,8 @@ class IslandOverlayService : Service() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             background = pillBackground
-            setPadding(42, 16, 42, 16)
+            setPadding(68, 30, 68, 28)
+            minimumWidth = 520
             layoutTransition = transition
             visibility = View.GONE
             scaleX = 0.6f
@@ -100,19 +102,22 @@ class IslandOverlayService : Service() {
         statusText = TextView(this).apply {
             text = ""
             setTextColor(Color.WHITE)
-            textSize = 13f
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
+            setPadding(0, 12, 0, 0)
         }
 
         controlsLayout = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             visibility = View.GONE
-            setPadding(0, 12, 0, 4)
+            setPadding(0, 18, 0, 8)
         }
 
         val btnPrev = Button(this).apply {
             text = "⏮"
+            textSize = 18f
             setBackgroundColor(Color.TRANSPARENT)
             setTextColor(Color.WHITE)
             setOnClickListener { activeController?.transportControls?.skipToPrevious() }
@@ -120,6 +125,7 @@ class IslandOverlayService : Service() {
 
         val btnPlayPause = Button(this).apply {
             text = "⏯"
+            textSize = 18f
             setBackgroundColor(Color.TRANSPARENT)
             setTextColor(Color.WHITE)
             setOnClickListener {
@@ -134,6 +140,7 @@ class IslandOverlayService : Service() {
 
         val btnNext = Button(this).apply {
             text = "⏭"
+            textSize = 18f
             setBackgroundColor(Color.TRANSPARENT)
             setTextColor(Color.WHITE)
             setOnClickListener { activeController?.transportControls?.skipToNext() }
@@ -155,11 +162,13 @@ class IslandOverlayService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = 6
+            y = -12
         }
 
         windowManager.addView(islandContainer, params)
@@ -233,12 +242,12 @@ class IslandOverlayService : Service() {
 
         if (isPlaying) {
             val title = activeController?.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "Music Playing"
-            val shortTitle = if (title.length > 18) title.substring(0, 18) + "..." else title
-            statusText.text = "🎵  $shortTitle"
+            val shortTitle = if (title.length > 20) title.substring(0, 20) + "..." else title
+            statusText.text = "🎵   $shortTitle"
             statusText.setTextColor(Color.WHITE)
             animateShow()
         } else if (isChargingNow) {
-            statusText.text = "⚡  Charging $batteryLevel%"
+            statusText.text = "⚡   Charging $batteryLevel%"
             statusText.setTextColor(Color.parseColor("#4CAF50"))
             isExpanded = false
             controlsLayout.visibility = View.GONE
