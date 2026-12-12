@@ -31,7 +31,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.telephony.TelephonyManager
 import android.text.TextUtils
 import android.transition.ChangeBounds
 import android.transition.Fade
@@ -144,19 +143,6 @@ class IslandOverlayService : Service() {
                 upsertItem(IslandItem("BAT", "SYSTEM", "Low Battery", "$level% remaining", "", expiresAt = System.currentTimeMillis() + 4000L))
             }
             wasCharging = isCharging
-        }
-    }
-
-    private val phoneStateReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            val state = intent?.getStringExtra(TelephonyManager.EXTRA_STATE)
-            if (state == TelephonyManager.EXTRA_STATE_IDLE) {
-                val removed = items.removeAll { it.type == "CALL" }
-                if (removed) {
-                    if (getVisibleItems().isEmpty()) isExpanded = false
-                    renderIsland(animateBounds = true)
-                }
-            }
         }
     }
 
@@ -430,7 +416,7 @@ class IslandOverlayService : Service() {
                             isSwiping = true
                         }
                         v.translationX = deltaX
-                        v.alpha = (1f - (abs(deltaX) / dp(260))).coerceIn(0.25f, 1f)
+                        v.alpha = (1f - (abs(deltaX) / dp(260).toFloat())).coerceIn(0.25f, 1f)
                     }
                     true
                 }
@@ -442,7 +428,7 @@ class IslandOverlayService : Service() {
                         val dir = if (deltaX > 0) 1f else -1f
                         if (visibleList.size > 1) {
                             v.animate()
-                                .translationX(dir * dp(150))
+                                .translationX(dir * dp(150).toFloat())
                                 .alpha(0f)
                                 .setDuration(150)
                                 .setInterpolator(DecelerateInterpolator())
@@ -454,7 +440,7 @@ class IslandOverlayService : Service() {
                                         } else {
                                             (activeIndex - 1 + visibleList.size) % visibleList.size
                                         }
-                                        v.translationX = -dir * dp(120)
+                                        v.translationX = -dir * dp(120).toFloat()
                                         renderIsland(animateBounds = false)
                                         v.animate()
                                             .translationX(0f)
@@ -470,7 +456,7 @@ class IslandOverlayService : Service() {
                         } else if (visibleList.size == 1) {
                             val targetItem = visibleList[0]
                             v.animate()
-                                .translationX(dir * dp(320))
+                                .translationX(dir * dp(320).toFloat())
                                 .alpha(0f)
                                 .setDuration(220)
                                 .setInterpolator(DecelerateInterpolator())
@@ -544,7 +530,6 @@ class IslandOverlayService : Service() {
 
         windowManager.addView(windowHost, windowParams)
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        registerReceiver(phoneStateReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED))
 
         val btFilter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
@@ -935,7 +920,6 @@ class IslandOverlayService : Service() {
         try { cameraManager.unregisterTorchCallback(torchCallback) } catch (_: Exception) {}
         activeController?.unregisterCallback(mediaCallback)
         unregisterReceiver(batteryReceiver)
-        unregisterReceiver(phoneStateReceiver)
         unregisterReceiver(bluetoothReceiver)
         unregisterReceiver(stateReceiver)
         windowManager.removeView(windowHost)
