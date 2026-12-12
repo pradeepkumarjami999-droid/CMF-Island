@@ -31,6 +31,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.telephony.TelephonyManager
 import android.text.TextUtils
 import android.transition.ChangeBounds
 import android.transition.Fade
@@ -42,7 +43,6 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.AccelerateInterpolator
-import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -98,7 +98,7 @@ class IslandOverlayService : Service() {
                 if (items.isEmpty()) isExpanded = false
                 renderIsland(animateBounds = true)
             }
-            handler.postDelayed(this, 1000L)
+            handler.postDelayed(this, 800L)
         }
     }
 
@@ -139,11 +139,25 @@ class IslandOverlayService : Service() {
             val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
 
             if (isCharging && !wasCharging && level >= 0) {
-                upsertItem(IslandItem("BAT", "SYSTEM", "Charging", "$level%", "", expiresAt = System.currentTimeMillis() + 3500L))
+                upsertItem(IslandItem("BAT", "SYSTEM", "Charging", "$level%", "", expiresAt = System.currentTimeMillis() + 4000L))
             } else if (!isCharging && level in 1..20 && wasCharging) {
-                upsertItem(IslandItem("BAT", "SYSTEM", "Low Battery", "$level% remaining", "", expiresAt = System.currentTimeMillis() + 3500L))
+                upsertItem(IslandItem("BAT", "SYSTEM", "Low Battery", "$level%", "", expiresAt = System.currentTimeMillis() + 4000L))
             }
             wasCharging = isCharging
+        }
+    }
+
+    private val phoneStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val state = intent?.getStringExtra(TelephonyManager.EXTRA_STATE)
+            if (state == TelephonyManager.EXTRA_STATE_IDLE) {
+                // Immediately clear CALL capsule when call ends or is rejected
+                val removed = items.removeAll { it.type == "CALL" }
+                if (removed) {
+                    if (getVisibleItems().isEmpty()) isExpanded = false
+                    renderIsland(animateBounds = true)
+                }
+            }
         }
     }
 
@@ -163,7 +177,7 @@ class IslandOverlayService : Service() {
                 BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED -> {
                     val state = intent.getIntExtra(BluetoothAdapter.EXTRA_CONNECTION_STATE, -1)
                     if (state == BluetoothAdapter.STATE_CONNECTED) {
-                        upsertItem(IslandItem("BT", "SYSTEM", "Bluetooth", "Earphones Connected", "", expiresAt = System.currentTimeMillis() + 4000L))
+                        upsertItem(IslandItem("BT", "SYSTEM", "Bluetooth", "Connected", "", expiresAt = System.currentTimeMillis() + 4000L))
                     }
                 }
             }
@@ -177,22 +191,32 @@ class IslandOverlayService : Service() {
                     val type = intent.getStringExtra("type") ?: return
                     val title = intent.getStringExtra("title") ?: return
                     val text = intent.getStringExtra("text") ?: ""
-                    val pkg = when (type) {
+                    val pkg = intent.getStringExtra("pkg") ?: when (type) {
                         "WHATSAPP" -> "com.whatsapp"
                         "TELEGRAM" -> "org.telegram"
                         "INSTAGRAM" -> "com.instagram"
                         "SMS" -> "messaging"
                         else -> ""
                     }
+                    // Persistent for messages until swiped; CALL clears automatically on hangup
                     val persistent = type in setOf("WHATSAPP", "TELEGRAM", "INSTAGRAM", "SMS", "CALL")
                     val expiry = if (persistent) 0L else System.currentTimeMillis() + 5000L
                     upsertItem(IslandItem("MSG_$type", type, title, text, pkg, expiresAt = expiry))
                 }
+                "com.cmf.dynamicisland.REMOVE_EVENT" -> {
+                    val type = intent.getStringExtra("type") ?: return
+                    val removed = items.removeAll { it.type == type }
+                    if (removed) {
+                        if (getVisibleItems().isEmpty()) isExpanded = false
+                        renderIsland(animateBounds = true)
+                    }
+                }
                 "com.cmf.dynamicisland.FOREGROUND_CHANGED" -> {
                     val fg = IslandAccessibilityService.currentForegroundPackage
                     if (fg.isNotEmpty()) {
-                        items.removeAll { it.sourcePkg.isNotEmpty() && fg.contains(it.sourcePkg) }
+                        items.removeAll { it.sourcePkg.isNotEmpty() && it.type != "MUSIC" && fg.equals(it.sourcePkg, ignoreCase = true) }
                     }
+                    if (getVisibleItems().isEmpty()) isExpanded = false
                     renderIsland(animateBounds = false)
                 }
                 "com.cmf.dynamicisland.UPDATE_STYLE" -> {
@@ -230,11 +254,9 @@ class IslandOverlayService : Service() {
         }
     }
 
-    // Apple Liquid Glass styling: frosted gradient + specular highlight rim + real behind-blur
     private fun applyGlassStyle() {
         val density = resources.displayMetrics.density
         val prefs = getSharedPreferences("island_prefs", Context.MODE_PRIVATE)
-        // Default 175 (~68% dark smoked glass) so wallpaper colors softly glow through
         val alpha = prefs.getInt("bg_alpha", 175).coerceIn(75, 245)
 
         val topSheen = Color.argb((alpha * 0.88f).toInt(), 28, 30, 36)
@@ -243,7 +265,6 @@ class IslandOverlayService : Service() {
 
         pillBackground.orientation = GradientDrawable.Orientation.TOP_BOTTOM
         pillBackground.colors = intArrayOf(topSheen, midGlass, bottomDepth)
-        // Crisp luminous Apple glass rim
         pillBackground.setStroke(
             (1.2f * density).toInt().coerceAtLeast(1),
             Color.argb(115, 255, 255, 255)
@@ -386,7 +407,7 @@ class IslandOverlayService : Service() {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
                     isSwiping = false
-                    v.animate().scaleX(0.95f).scaleY(0.95f).setDuration(90).start()
+                    v.animate().scaleX(0.95f).scaleY(0.95f).setDuration(85).start()
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -395,26 +416,70 @@ class IslandOverlayService : Service() {
                         isSwiping = true
                         v.scaleX = 1f
                         v.scaleY = 1f
-                        v.translationX = deltaX * 0.45f
+                        v.translationX = deltaX * 0.85f
+                        v.alpha = (1f - (abs(deltaX) / dp(220))).coerceIn(0.35f, 1f)
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    v.animate().scaleX(1f).scaleY(1f).translationX(0f).setDuration(160).start()
                     val deltaX = event.rawX - downRawX
                     val visibleList = getVisibleItems()
-                    if (isSwiping && abs(deltaX) > dp(40)) {
+                    if (isSwiping && abs(deltaX) > dp(42)) {
+                        val dir = if (deltaX > 0) 1f else -1f
                         if (visibleList.size > 1) {
-                            activeIndex = if (deltaX < 0) {
-                                (activeIndex + 1) % visibleList.size
-                            } else {
-                                (activeIndex - 1 + visibleList.size) % visibleList.size
-                            }
-                            renderIsland(animateBounds = true)
+                            // Smoothly slide out and bounce back in with next item
+                            v.animate()
+                                .translationX(dir * dp(90))
+                                .alpha(0f)
+                                .setDuration(130)
+                                .withEndAction {
+                                    activeIndex = if (deltaX < 0) {
+                                        (activeIndex + 1) % visibleList.size
+                                    } else {
+                                        (activeIndex - 1 + visibleList.size) % visibleList.size
+                                    }
+                                    v.translationX = -dir * dp(70)
+                                    renderIsland(animateBounds = false)
+                                    v.animate()
+                                        .translationX(0f)
+                                        .alpha(1f)
+                                        .scaleX(1f)
+                                        .scaleY(1f)
+                                        .setDuration(220)
+                                        .setInterpolator(OvershootInterpolator(1.3f))
+                                        .start()
+                                }
+                                .start()
                         } else if (visibleList.size == 1) {
-                            removeItem(visibleList[0])
+                            // Smoothly fling out and dismiss single item
+                            v.animate()
+                                .translationX(dir * dp(220))
+                                .alpha(0f)
+                                .setDuration(190)
+                                .setInterpolator(AccelerateInterpolator())
+                                .withEndAction {
+                                    v.translationX = 0f
+                                    v.alpha = 1f
+                                    v.scaleX = 1f
+                                    v.scaleY = 1f
+                                    removeItem(visibleList[0])
+                                }
+                                .start()
+                        } else {
+                            v.animate().translationX(0f).alpha(1f).scaleX(1f).scaleY(1f).setDuration(180).start()
                         }
-                    } else if (!isSwiping) {
+                    } else if (isSwiping) {
+                        // Spring snap back if swipe wasn't far enough
+                        v.animate()
+                            .translationX(0f)
+                            .alpha(1f)
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(220)
+                            .setInterpolator(OvershootInterpolator(1.4f))
+                            .start()
+                    } else {
+                        v.animate().scaleX(1f).scaleY(1f).translationX(0f).alpha(1f).setDuration(120).start()
                         isExpanded = !isExpanded
                         renderIsland(animateBounds = true)
                     }
@@ -461,6 +526,7 @@ class IslandOverlayService : Service() {
 
         windowManager.addView(windowHost, windowParams)
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        registerReceiver(phoneStateReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED))
 
         val btFilter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
@@ -470,6 +536,7 @@ class IslandOverlayService : Service() {
 
         val stateFilter = IntentFilter().apply {
             addAction("com.cmf.dynamicisland.LIVE_EVENT")
+            addAction("com.cmf.dynamicisland.REMOVE_EVENT")
             addAction("com.cmf.dynamicisland.FOREGROUND_CHANGED")
             addAction("com.cmf.dynamicisland.UPDATE_STYLE")
         }
@@ -484,9 +551,11 @@ class IslandOverlayService : Service() {
     }
 
     private fun getVisibleItems(): List<IslandItem> {
-        val fg = IslandAccessibilityService.currentForegroundPackage
+        val fg = IslandAccessibilityService.currentForegroundPackage.lowercase()
         return items.filter { item ->
-            item.sourcePkg.isEmpty() || fg.isEmpty() || !fg.contains(item.sourcePkg)
+            val src = item.sourcePkg.lowercase()
+            if (src.isEmpty() || fg.isEmpty()) true
+            else !fg.contains(src) && !src.contains(fg)
         }
     }
 
@@ -525,18 +594,32 @@ class IslandOverlayService : Service() {
         }
     }
 
+    // Apple-style spring bounce for BOTH expanding and collapsing
     private fun applyAppleSpringTransition(expanding: Boolean) {
         val bounds = ChangeBounds().apply {
-            duration = if (expanding) 380L else 280L
-            interpolator = if (expanding) OvershootInterpolator(1.15f) else DecelerateInterpolator(1.4f)
+            duration = if (expanding) 380L else 340L
+            interpolator = if (expanding) OvershootInterpolator(1.2f) else OvershootInterpolator(1.35f)
         }
-        val fade = Fade().apply { duration = 160L }
+        val fade = Fade().apply { duration = 150L }
         val transition = TransitionSet().apply {
             ordering = TransitionSet.ORDERING_TOGETHER
             addTransition(bounds)
             addTransition(fade)
         }
         TransitionManager.beginDelayedTransition(windowHost, transition)
+
+        // Extra tactile spring pulse when collapsing back to small pill
+        if (!expanding) {
+            rootContainer.pivotX = rootContainer.width / 2f
+            rootContainer.pivotY = 0f
+            val sx = PropertyValuesHolder.ofFloat(View.SCALE_X, 1.06f, 0.96f, 1.0f)
+            val sy = PropertyValuesHolder.ofFloat(View.SCALE_Y, 1.06f, 0.95f, 1.0f)
+            ObjectAnimator.ofPropertyValuesHolder(rootContainer, sx, sy).apply {
+                duration = 340L
+                interpolator = OvershootInterpolator(1.4f)
+                start()
+            }
+        }
     }
 
     private fun renderIsland(animateBounds: Boolean) {
@@ -691,6 +774,8 @@ class IslandOverlayService : Service() {
             leftBadgeText.text = current.title
             rightBadgeText.text = if (visibleList.size > 1) {
                 "+${visibleList.size - 1}"
+            } else if (current.id == "BAT") {
+                current.subtitle
             } else {
                 when (current.type) {
                     "WHATSAPP" -> "WA"
@@ -702,11 +787,12 @@ class IslandOverlayService : Service() {
                 }
             }
             rightBadgeText.setTextColor(
-                when (current.type) {
-                    "WHATSAPP" -> Color.parseColor("#4ADE80")
-                    "TELEGRAM" -> Color.parseColor("#38BDF8")
-                    "INSTAGRAM" -> Color.parseColor("#F472B6")
-                    "TORCH" -> Color.parseColor("#FACC15")
+                when {
+                    current.id == "BAT" -> Color.parseColor("#4ADE80")
+                    current.type == "WHATSAPP" -> Color.parseColor("#4ADE80")
+                    current.type == "TELEGRAM" -> Color.parseColor("#38BDF8")
+                    current.type == "INSTAGRAM" -> Color.parseColor("#F472B6")
+                    current.type == "TORCH" -> Color.parseColor("#FACC15")
                     else -> Color.parseColor("#E4E4E7")
                 }
             )
@@ -813,6 +899,7 @@ class IslandOverlayService : Service() {
         try { cameraManager.unregisterTorchCallback(torchCallback) } catch (_: Exception) {}
         activeController?.unregisterCallback(mediaCallback)
         unregisterReceiver(batteryReceiver)
+        unregisterReceiver(phoneStateReceiver)
         unregisterReceiver(bluetoothReceiver)
         unregisterReceiver(stateReceiver)
         windowManager.removeView(windowHost)
