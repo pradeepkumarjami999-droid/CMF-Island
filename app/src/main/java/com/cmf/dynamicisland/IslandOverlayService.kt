@@ -95,7 +95,7 @@ class IslandOverlayService : Service() {
             val now = System.currentTimeMillis()
             val removed = items.removeAll { it.expiresAt in 1..now }
             if (removed) {
-                if (items.isEmpty()) isExpanded = false
+                if (getVisibleItems().isEmpty()) isExpanded = false
                 renderIsland(animateBounds = true)
             }
             handler.postDelayed(this, 800L)
@@ -141,7 +141,7 @@ class IslandOverlayService : Service() {
             if (isCharging && !wasCharging && level >= 0) {
                 upsertItem(IslandItem("BAT", "SYSTEM", "Charging", "$level%", "", expiresAt = System.currentTimeMillis() + 4000L))
             } else if (!isCharging && level in 1..20 && wasCharging) {
-                upsertItem(IslandItem("BAT", "SYSTEM", "Low Battery", "$level%", "", expiresAt = System.currentTimeMillis() + 4000L))
+                upsertItem(IslandItem("BAT", "SYSTEM", "Low Battery", "$level% remaining", "", expiresAt = System.currentTimeMillis() + 4000L))
             }
             wasCharging = isCharging
         }
@@ -151,7 +151,6 @@ class IslandOverlayService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val state = intent?.getStringExtra(TelephonyManager.EXTRA_STATE)
             if (state == TelephonyManager.EXTRA_STATE_IDLE) {
-                // Immediately clear CALL capsule when call ends or is rejected
                 val removed = items.removeAll { it.type == "CALL" }
                 if (removed) {
                     if (getVisibleItems().isEmpty()) isExpanded = false
@@ -198,7 +197,6 @@ class IslandOverlayService : Service() {
                         "SMS" -> "messaging"
                         else -> ""
                     }
-                    // Persistent for messages until swiped; CALL clears automatically on hangup
                     val persistent = type in setOf("WHATSAPP", "TELEGRAM", "INSTAGRAM", "SMS", "CALL")
                     val expiry = if (persistent) 0L else System.currentTimeMillis() + 5000L
                     upsertItem(IslandItem("MSG_$type", type, title, text, pkg, expiresAt = expiry))
@@ -212,11 +210,17 @@ class IslandOverlayService : Service() {
                     }
                 }
                 "com.cmf.dynamicisland.FOREGROUND_CHANGED" -> {
-                    val fg = IslandAccessibilityService.currentForegroundPackage
+                    val fg = IslandAccessibilityService.currentForegroundPackage.lowercase()
                     if (fg.isNotEmpty()) {
-                        items.removeAll { it.sourcePkg.isNotEmpty() && it.type != "MUSIC" && fg.equals(it.sourcePkg, ignoreCase = true) }
+                        items.removeAll {
+                            it.sourcePkg.isNotEmpty() &&
+                            it.type != "MUSIC" &&
+                            fg.contains(it.sourcePkg.lowercase())
+                        }
                     }
-                    if (getVisibleItems().isEmpty()) isExpanded = false
+                    if (getVisibleItems().isEmpty()) {
+                        isExpanded = false
+                    }
                     renderIsland(animateBounds = false)
                 }
                 "com.cmf.dynamicisland.UPDATE_STYLE" -> {
@@ -427,7 +431,6 @@ class IslandOverlayService : Service() {
                     if (isSwiping && abs(deltaX) > dp(42)) {
                         val dir = if (deltaX > 0) 1f else -1f
                         if (visibleList.size > 1) {
-                            // Smoothly slide out and bounce back in with next item
                             v.animate()
                                 .translationX(dir * dp(90))
                                 .alpha(0f)
@@ -451,7 +454,6 @@ class IslandOverlayService : Service() {
                                 }
                                 .start()
                         } else if (visibleList.size == 1) {
-                            // Smoothly fling out and dismiss single item
                             v.animate()
                                 .translationX(dir * dp(220))
                                 .alpha(0f)
@@ -469,7 +471,6 @@ class IslandOverlayService : Service() {
                             v.animate().translationX(0f).alpha(1f).scaleX(1f).scaleY(1f).setDuration(180).start()
                         }
                     } else if (isSwiping) {
-                        // Spring snap back if swipe wasn't far enough
                         v.animate()
                             .translationX(0f)
                             .alpha(1f)
@@ -551,11 +552,30 @@ class IslandOverlayService : Service() {
     }
 
     private fun getVisibleItems(): List<IslandItem> {
-        val fg = IslandAccessibilityService.currentForegroundPackage.lowercase()
+        val fg = IslandAccessibilityService.resolveForegroundPackage().lowercase()
+        if (fg.isEmpty()) return items
+
         return items.filter { item ->
-            val src = item.sourcePkg.lowercase()
-            if (src.isEmpty() || fg.isEmpty()) true
-            else !fg.contains(src) && !src.contains(fg)
+            when (item.type) {
+                "MUSIC" -> {
+                    val isMusicAppOpen = fg.contains("youtube.music") ||
+                        fg.contains("spotify") ||
+                        fg.contains("jiosaavn") ||
+                        fg.contains("wynk") ||
+                        fg.contains("gaana") ||
+                        fg.contains("amazon.mp3") ||
+                        (item.sourcePkg.isNotEmpty() && fg.contains(item.sourcePkg.lowercase()))
+                    !isMusicAppOpen
+                }
+                "WHATSAPP" -> !fg.contains("whatsapp")
+                "TELEGRAM" -> !fg.contains("telegram")
+                "INSTAGRAM" -> !fg.contains("instagram")
+                "SMS" -> !fg.contains("messaging") && !fg.contains("mms") && !fg.contains("sms")
+                else -> {
+                    val src = item.sourcePkg.lowercase()
+                    src.isEmpty() || (!fg.contains(src) && !src.contains(fg))
+                }
+            }
         }
     }
 
@@ -594,7 +614,6 @@ class IslandOverlayService : Service() {
         }
     }
 
-    // Apple-style spring bounce for BOTH expanding and collapsing
     private fun applyAppleSpringTransition(expanding: Boolean) {
         val bounds = ChangeBounds().apply {
             duration = if (expanding) 380L else 340L
@@ -608,7 +627,6 @@ class IslandOverlayService : Service() {
         }
         TransitionManager.beginDelayedTransition(windowHost, transition)
 
-        // Extra tactile spring pulse when collapsing back to small pill
         if (!expanding) {
             rootContainer.pivotX = rootContainer.width / 2f
             rootContainer.pivotY = 0f
