@@ -35,6 +35,7 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.Space
@@ -44,6 +45,7 @@ import kotlin.math.abs
 class IslandOverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
+    private lateinit var touchWrapper: FrameLayout
     private lateinit var rootContainer: LinearLayout
     private lateinit var pillBackground: GradientDrawable
 
@@ -155,6 +157,13 @@ class IslandOverlayService : Service() {
         fun dp(v: Int): Int = (v * density).toInt()
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
+        // Invisible wrapper extending slightly below status bar so touches bypass Android's top-edge block
+        touchWrapper = FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(12), 0, dp(12), dp(22))
+            visibility = View.GONE
+        }
+
         pillBackground = GradientDrawable().apply {
             setColor(Color.BLACK)
             cornerRadius = dp(32).toFloat()
@@ -167,7 +176,6 @@ class IslandOverlayService : Service() {
             background = pillBackground
             setPadding(dp(12), dp(7), dp(12), dp(7))
             minimumHeight = dp(34)
-            visibility = View.GONE
         }
 
         val sideWidth = dp(64)
@@ -301,11 +309,12 @@ class IslandOverlayService : Service() {
 
         rootContainer.addView(compactRow)
         rootContainer.addView(expandedCard)
+        touchWrapper.addView(rootContainer)
 
         var downRawX = 0f
         var isSwiping = false
 
-        rootContainer.setOnTouchListener { v, event ->
+        touchWrapper.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_OUTSIDE -> {
                     if (isExpanded && alertTitle == null) {
@@ -324,8 +333,8 @@ class IslandOverlayService : Service() {
                     val deltaX = event.rawX - downRawX
                     if (abs(deltaX) > touchSlop) {
                         isSwiping = true
-                        v.translationX = deltaX
-                        v.alpha = (1f - (abs(deltaX) / dp(140))).coerceIn(0.2f, 1f)
+                        rootContainer.translationX = deltaX
+                        rootContainer.alpha = (1f - (abs(deltaX) / dp(140))).coerceIn(0.2f, 1f)
                     }
                     true
                 }
@@ -335,9 +344,9 @@ class IslandOverlayService : Service() {
                         val direction = if (deltaX > 0) 1f else -1f
                         swipeDismiss(direction)
                     } else if (isSwiping) {
-                        v.animate().translationX(0f).alpha(1f).setDuration(180).start()
+                        rootContainer.animate().translationX(0f).alpha(1f).setDuration(180).start()
                     } else {
-                        v.translationX = 0f
+                        rootContainer.translationX = 0f
                         if (alertTitle != null) {
                             handler.removeCallbacks(clearAlertRunnable)
                             clearAlertRunnable.run()
@@ -371,7 +380,7 @@ class IslandOverlayService : Service() {
             }
         }
 
-        windowManager.addView(rootContainer, params)
+        windowManager.addView(touchWrapper, params)
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
         val filter = IntentFilter("com.cmf.dynamicisland.LIVE_EVENT")
@@ -406,7 +415,7 @@ class IslandOverlayService : Service() {
             .setInterpolator(AccelerateInterpolator())
             .setListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    rootContainer.visibility = View.GONE
+                    touchWrapper.visibility = View.GONE
                     rootContainer.translationX = 0f
                     rootContainer.alpha = 1f
                     rootContainer.animate().setListener(null)
@@ -517,7 +526,7 @@ class IslandOverlayService : Service() {
         if (isVisible) return
         isVisible = true
         rootContainer.translationX = 0f
-        rootContainer.visibility = View.VISIBLE
+        touchWrapper.visibility = View.VISIBLE
         rootContainer.pivotX = rootContainer.width / 2f
         rootContainer.pivotY = 0f
 
@@ -547,7 +556,7 @@ class IslandOverlayService : Service() {
             interpolator = AccelerateInterpolator()
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    if (!isVisible) rootContainer.visibility = View.GONE
+                    if (!isVisible) touchWrapper.visibility = View.GONE
                 }
             })
             start()
@@ -605,7 +614,7 @@ class IslandOverlayService : Service() {
         activeController?.unregisterCallback(mediaCallback)
         unregisterReceiver(batteryReceiver)
         unregisterReceiver(eventReceiver)
-        windowManager.removeView(rootContainer)
+        windowManager.removeView(touchWrapper)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
