@@ -9,12 +9,13 @@ class IslandAccessibilityService : AccessibilityService() {
 
     companion object {
         var instance: IslandAccessibilityService? = null
+        var currentForegroundPackage: String = ""
+        var onScreenTouchedOutside: (() -> Unit)? = null
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        // Restart IslandOverlayService so it immediately switches to TYPE_ACCESSIBILITY_OVERLAY
         val serviceIntent = Intent(this, IslandOverlayService::class.java)
         try {
             stopService(serviceIntent)
@@ -26,7 +27,25 @@ class IslandAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {}
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                val pkg = event.packageName?.toString() ?: return
+                if (pkg != packageName && !pkg.contains("systemui")) {
+                    currentForegroundPackage = pkg
+                    sendBroadcast(Intent("com.cmf.dynamicisland.FOREGROUND_CHANGED").setPackage(packageName))
+                }
+            }
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                val pkg = event.packageName?.toString() ?: ""
+                if (pkg != packageName) {
+                    onScreenTouchedOutside?.invoke()
+                }
+            }
+        }
+    }
 
     override fun onInterrupt() {}
 
