@@ -55,7 +55,7 @@ class IslandOverlayService : Service() {
 
     data class IslandItem(
         val id: String,
-        val type: String, // WHATSAPP, TELEGRAM, INSTAGRAM, SMS, CALL, MUSIC, TORCH, SYSTEM
+        val type: String,
         val title: String,
         val subtitle: String,
         val sourcePkg: String,
@@ -304,7 +304,6 @@ class IslandOverlayService : Service() {
         fun dp(v: Int): Int = (v * density).toInt()
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
-        // Full-width transparent host prevents clipping & vertical jerk during horizontal swipe
         windowHost = FrameLayout(this).apply {
             visibility = View.GONE
             clipChildren = false
@@ -430,7 +429,6 @@ class IslandOverlayService : Service() {
                             v.translationY = 0f
                             isSwiping = true
                         }
-                        // Pure horizontal 1:1 finger tracking without vertical drift
                         v.translationX = deltaX
                         v.alpha = (1f - (abs(deltaX) / dp(260))).coerceIn(0.25f, 1f)
                     }
@@ -443,50 +441,54 @@ class IslandOverlayService : Service() {
                     if (isSwiping && abs(deltaX) > dp(36)) {
                         val dir = if (deltaX > 0) 1f else -1f
                         if (visibleList.size > 1) {
-                            // Glide out to side and spring in next item smoothly
                             v.animate()
                                 .translationX(dir * dp(150))
                                 .alpha(0f)
                                 .setDuration(150)
                                 .setInterpolator(DecelerateInterpolator())
-                                .withEndAction {
-                                    activeIndex = if (deltaX < 0) {
-                                        (activeIndex + 1) % visibleList.size
-                                    } else {
-                                        (activeIndex - 1 + visibleList.size) % visibleList.size
+                                .setListener(object : AnimatorListenerAdapter() {
+                                    override fun onAnimationEnd(animation: Animator) {
+                                        v.animate().setListener(null)
+                                        activeIndex = if (deltaX < 0) {
+                                            (activeIndex + 1) % visibleList.size
+                                        } else {
+                                            (activeIndex - 1 + visibleList.size) % visibleList.size
+                                        }
+                                        v.translationX = -dir * dp(120)
+                                        renderIsland(animateBounds = false)
+                                        v.animate()
+                                            .translationX(0f)
+                                            .alpha(1f)
+                                            .scaleX(1f)
+                                            .scaleY(1f)
+                                            .setDuration(260)
+                                            .setInterpolator(OvershootInterpolator(1.1f))
+                                            .start()
                                     }
-                                    v.translationX = -dir * dp(120)
-                                    renderIsland(animateBounds = false)
-                                    v.animate()
-                                        .translationX(0f)
-                                        .alpha(1f)
-                                        .scaleX(1f)
-                                        .scaleY(1f)
-                                        .setDuration(260)
-                                        .setInterpolator(OvershootInterpolator(1.1f))
-                                        .start()
-                                }
+                                })
                                 .start()
                         } else if (visibleList.size == 1) {
-                            // Glide cleanly off-screen without vertical jerk
+                            val targetItem = visibleList[0]
                             v.animate()
                                 .translationX(dir * dp(320))
                                 .alpha(0f)
                                 .setDuration(220)
                                 .setInterpolator(DecelerateInterpolator())
-                                .withEndAction {
-                                    v.translationX = 0f
-                                    v.alpha = 1f
-                                    v.scaleX = 1f
-                                    v.scaleY = 1f
-                                    removeItem(visibleList[0])
-                                }
+                                .setListener(object : AnimatorListenerAdapter() {
+                                    override fun onAnimationEnd(animation: Animator) {
+                                        v.animate().setListener(null)
+                                        v.translationX = 0f
+                                        v.alpha = 1f
+                                        v.scaleX = 1f
+                                        v.scaleY = 1f
+                                        removeItem(targetItem)
+                                    }
+                                })
                                 .start()
                         } else {
                             v.animate().translationX(0f).alpha(1f).scaleX(1f).scaleY(1f).setDuration(180).start()
                         }
                     } else if (isSwiping) {
-                        // Gentle spring back to center if swipe was short
                         v.animate()
                             .translationX(0f)
                             .alpha(1f)
