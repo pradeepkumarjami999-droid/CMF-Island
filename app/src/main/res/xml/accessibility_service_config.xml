@@ -3,5 +3,5 @@
     android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:canRetrieveWindowContent="false"
-    android:description="@string/app_name"
+    android:description="System Capsule Touch"
     android:notificationTimeout="100" />
