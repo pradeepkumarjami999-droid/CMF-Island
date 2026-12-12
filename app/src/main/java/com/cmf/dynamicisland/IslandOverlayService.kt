@@ -35,6 +35,7 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.Space
@@ -44,6 +45,7 @@ import kotlin.math.abs
 class IslandOverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
+    private lateinit var hostLayout: FrameLayout
     private lateinit var rootContainer: LinearLayout
     private lateinit var pillBackground: GradientDrawable
 
@@ -157,24 +159,30 @@ class IslandOverlayService : Service() {
         fun dp(v: Int): Int = (v * density).toInt()
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
+        // Host layout has 1% alpha (0x03000000) so Android NEVER ignores its touch hit-box below the status bar
+        hostLayout = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#03000000"))
+            setPadding(dp(8), 0, dp(8), dp(18))
+            visibility = View.GONE
+        }
+
         pillBackground = GradientDrawable().apply {
             setColor(Color.BLACK)
             cornerRadius = dp(32).toFloat()
             setStroke(dp(1), Color.parseColor("#2E2E2E"))
         }
 
-        // 42dp height extends just past the 38dp status-bar touch dead-zone so Android registers touches
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = pillBackground
-            setPadding(dp(12), dp(8), dp(12), dp(10))
-            minimumHeight = dp(42)
-            visibility = View.GONE
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            minimumHeight = dp(34)
         }
 
-        val sideWidth = dp(64)
-        val cameraHoleWidth = dp(28)
+        // Narrower 52dp side width so right waveform never overlaps network speed icon
+        val sideWidth = dp(52)
+        val cameraHoleWidth = dp(26)
 
         compactRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -188,12 +196,12 @@ class IslandOverlayService : Service() {
         }
 
         leftIcon = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18))
+            layoutParams = LinearLayout.LayoutParams(dp(17), dp(17))
             scaleType = ImageView.ScaleType.CENTER_CROP
         }
 
         leftBadgeText = TextView(this).apply {
-            textSize = 11f
+            textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             setPadding(dp(4), 0, 0, 0)
@@ -205,7 +213,7 @@ class IslandOverlayService : Service() {
         leftBox.addView(leftBadgeText)
 
         val cameraGap = Space(this).apply {
-            layoutParams = LinearLayout.LayoutParams(cameraHoleWidth, dp(24))
+            layoutParams = LinearLayout.LayoutParams(cameraHoleWidth, dp(22))
         }
 
         val rightBox = LinearLayout(this).apply {
@@ -216,7 +224,7 @@ class IslandOverlayService : Service() {
 
         rightWaveform = TextView(this).apply {
             text = "ılılı"
-            textSize = 11f
+            textSize = 10.5f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#FF6B6B"))
             gravity = Gravity.END
@@ -233,7 +241,7 @@ class IslandOverlayService : Service() {
             gravity = Gravity.CENTER_HORIZONTAL
             visibility = View.GONE
             setPadding(dp(10), dp(22), dp(10), dp(8))
-            minimumWidth = dp(260)
+            minimumWidth = dp(250)
         }
 
         val infoRow = LinearLayout(this).apply {
@@ -304,11 +312,12 @@ class IslandOverlayService : Service() {
 
         rootContainer.addView(compactRow)
         rootContainer.addView(expandedCard)
+        hostLayout.addView(rootContainer)
 
         var downRawX = 0f
         var isSwiping = false
 
-        rootContainer.setOnTouchListener { v, event ->
+        hostLayout.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
@@ -319,8 +328,8 @@ class IslandOverlayService : Service() {
                     val deltaX = event.rawX - downRawX
                     if (abs(deltaX) > touchSlop) {
                         isSwiping = true
-                        v.translationX = deltaX
-                        v.alpha = (1f - (abs(deltaX) / dp(140))).coerceIn(0.2f, 1f)
+                        rootContainer.translationX = deltaX
+                        rootContainer.alpha = (1f - (abs(deltaX) / dp(140))).coerceIn(0.2f, 1f)
                     }
                     true
                 }
@@ -330,9 +339,9 @@ class IslandOverlayService : Service() {
                         val direction = if (deltaX > 0) 1f else -1f
                         swipeDismiss(direction)
                     } else if (isSwiping) {
-                        v.animate().translationX(0f).alpha(1f).setDuration(180).start()
+                        rootContainer.animate().translationX(0f).alpha(1f).setDuration(180).start()
                     } else {
-                        v.translationX = 0f
+                        rootContainer.translationX = 0f
                         if (alertTitle != null) {
                             handler.removeCallbacks(clearAlertRunnable)
                             clearAlertRunnable.run()
@@ -370,7 +379,7 @@ class IslandOverlayService : Service() {
             }
         }
 
-        windowManager.addView(rootContainer, params)
+        windowManager.addView(hostLayout, params)
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
         val filter = IntentFilter("com.cmf.dynamicisland.LIVE_EVENT")
@@ -405,7 +414,7 @@ class IslandOverlayService : Service() {
             .setInterpolator(AccelerateInterpolator())
             .setListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    rootContainer.visibility = View.GONE
+                    hostLayout.visibility = View.GONE
                     rootContainer.translationX = 0f
                     rootContainer.alpha = 1f
                     rootContainer.animate().setListener(null)
@@ -516,7 +525,7 @@ class IslandOverlayService : Service() {
         if (isVisible) return
         isVisible = true
         rootContainer.translationX = 0f
-        rootContainer.visibility = View.VISIBLE
+        hostLayout.visibility = View.VISIBLE
         rootContainer.pivotX = rootContainer.width / 2f
         rootContainer.pivotY = 0f
 
@@ -546,7 +555,7 @@ class IslandOverlayService : Service() {
             interpolator = AccelerateInterpolator()
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    if (!isVisible) rootContainer.visibility = View.GONE
+                    if (!isVisible) hostLayout.visibility = View.GONE
                 }
             })
             start()
@@ -604,7 +613,7 @@ class IslandOverlayService : Service() {
         activeController?.unregisterCallback(mediaCallback)
         unregisterReceiver(batteryReceiver)
         unregisterReceiver(eventReceiver)
-        windowManager.removeView(rootContainer)
+        windowManager.removeView(hostLayout)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
