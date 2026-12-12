@@ -31,6 +31,7 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.OvershootInterpolator
@@ -38,6 +39,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.Space
 import android.widget.TextView
+import kotlin.math.abs
 
 class IslandOverlayService : Service() {
 
@@ -58,6 +60,9 @@ class IslandOverlayService : Service() {
 
     private var isExpanded = false
     private var isVisible = false
+    private var isDismissedForCurrent = false
+    private var lastTrackTitle: String? = null
+
     private var activeController: MediaController? = null
     private var wasCharging = false
     private var alertTitle: String? = null
@@ -89,10 +94,18 @@ class IslandOverlayService : Service() {
 
     private val mediaCallback = object : MediaController.Callback() {
         override fun onPlaybackStateChanged(state: PlaybackState?) {
+            if (state?.state != PlaybackState.STATE_PLAYING) {
+                isDismissedForCurrent = false
+            }
             renderIsland()
         }
 
         override fun onMetadataChanged(metadata: MediaMetadata?) {
+            val newTitle = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
+            if (newTitle != null && newTitle != lastTrackTitle) {
+                lastTrackTitle = newTitle
+                isDismissedForCurrent = false
+            }
             renderIsland()
         }
     }
@@ -140,6 +153,7 @@ class IslandOverlayService : Service() {
 
         val density = resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
         pillBackground = GradientDrawable().apply {
             setColor(Color.BLACK)
@@ -154,8 +168,6 @@ class IslandOverlayService : Service() {
             setPadding(dp(12), dp(7), dp(12), dp(7))
             minimumHeight = dp(34)
             visibility = View.GONE
-            isClickable = true
-            isFocusable = true
         }
 
         val sideWidth = dp(64)
@@ -290,27 +302,59 @@ class IslandOverlayService : Service() {
         rootContainer.addView(compactRow)
         rootContainer.addView(expandedCard)
 
-        val toggleListener = View.OnClickListener {
-            if (alertTitle != null) {
-                handler.removeCallbacks(clearAlertRunnable)
-                clearAlertRunnable.run()
-            } else {
-                isExpanded = !isExpanded
-                animateMorph()
-                renderIsland()
-            }
-        }
-        rootContainer.setOnClickListener(toggleListener)
-        compactRow.setOnClickListener(toggleListener)
+        // Handles Tap (Expand/Collapse), Horizontal Swipe (Dismiss to side), and Outside Tap
+        var downRawX = 0f
+        var isSwiping = false
 
-        rootContainer.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_OUTSIDE && isExpanded && alertTitle == null) {
-                isExpanded = false
-                animateMorph()
-                renderIsland()
-                true
-            } else {
-                false
+        rootContainer.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_OUTSIDE -> {
+                    if (isExpanded && alertTitle == null) {
+                        isExpanded = false
+                        animateMorph()
+                        renderIsland()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    isSwiping = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val deltaX = event.rawX - downRawX
+                    if (abs(deltaX) > touchSlop) {
+                        isSwiping = true
+                        v.translationX = deltaX
+                        v.alpha = (1f - (abs(deltaX) / dp(140))).coerceIn(0.2f, 1f)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val deltaX = event.rawX - downRawX
+                    if (isSwiping && abs(deltaX) > dp(45)) {
+                        // Swipe away smoothly to left or right
+                        val direction = if (deltaX > 0) 1f else -1f
+                        swipeDismiss(direction)
+                    } else if (isSwiping) {
+                        // Snap back to center if swipe was too short
+                        v.animate().translationX(0f).alpha(1f).setDuration(180).start()
+                    } else {
+                        // Normal Tap -> Expand or Collapse
+                        v.translationX = 0f
+                        if (alertTitle != null) {
+                            handler.removeCallbacks(clearAlertRunnable)
+                            clearAlertRunnable.run()
+                        } else {
+                            isExpanded = !isExpanded
+                            animateMorph()
+                            renderIsland()
+                        }
+                    }
+                    isSwiping = false
+                    true
+                }
+                else -> false
             }
         }
 
@@ -342,6 +386,37 @@ class IslandOverlayService : Service() {
         }
 
         setupMediaListener()
+    }
+
+    private fun swipeDismiss(direction: Float) {
+        val density = resources.displayMetrics.density
+        isVisible = false
+        isExpanded = false
+        handler.removeCallbacks(waveRunnable)
+
+        if (alertTitle != null) {
+            handler.removeCallbacks(clearAlertRunnable)
+            alertTitle = null
+            alertBody = null
+            alertType = null
+        } else {
+            isDismissedForCurrent = true
+        }
+
+        rootContainer.animate()
+            .translationX(direction * 220f * density)
+            .alpha(0f)
+            .setDuration(220)
+            .setInterpolator(AccelerateInterpolator())
+            .setListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    rootContainer.visibility = View.GONE
+                    rootContainer.translationX = 0f
+                    rootContainer.alpha = 1f
+                    rootContainer.animate().setListener(null)
+                }
+            })
+            .start()
     }
 
     private fun animateMorph() {
@@ -400,9 +475,10 @@ class IslandOverlayService : Service() {
             return
         }
 
-        if (isPlaying) {
+        if (isPlaying && !isDismissedForCurrent) {
             val meta = activeController?.metadata
             val songTitle = meta?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "Music"
+            lastTrackTitle = songTitle
             val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "Playing"
             val art: Bitmap? = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
                 ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
@@ -444,6 +520,7 @@ class IslandOverlayService : Service() {
     private fun animateShow() {
         if (isVisible) return
         isVisible = true
+        rootContainer.translationX = 0f
         rootContainer.visibility = View.VISIBLE
         rootContainer.pivotX = rootContainer.width / 2f
         rootContainer.pivotY = 0f
@@ -496,6 +573,7 @@ class IslandOverlayService : Service() {
         activeController?.unregisterCallback(mediaCallback)
         activeController = if (!controllers.isNullOrEmpty()) controllers[0] else null
         activeController?.registerCallback(mediaCallback, handler)
+        isDismissedForCurrent = false
         renderIsland()
     }
 
