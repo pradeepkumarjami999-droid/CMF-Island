@@ -309,14 +309,6 @@ class IslandOverlayService : Service() {
 
         rootContainer.setOnTouchListener { v, event ->
             when (event.actionMasked) {
-                MotionEvent.ACTION_OUTSIDE -> {
-                    if (isExpanded && alertTitle == null) {
-                        isExpanded = false
-                        animateMorph()
-                        renderIsland()
-                    }
-                    true
-                }
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
                     isSwiping = false
@@ -362,13 +354,12 @@ class IslandOverlayService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         }
 
+        // Clean flags without FLAG_NOT_TOUCH_MODAL so CMF/Nothing OS routes cutout touches directly here
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
