@@ -20,7 +20,8 @@ class IslandAccessibilityService : AccessibilityService() {
             }
             if (!activePkg.isNullOrEmpty() &&
                 activePkg != "com.cmf.dynamicisland" &&
-                !activePkg.contains("systemui")) {
+                !activePkg.contains("systemui") &&
+                !activePkg.contains("inputmethod")) {
                 currentForegroundPackage = activePkg
             }
             return currentForegroundPackage
@@ -30,6 +31,7 @@ class IslandAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        resolveForegroundPackage()
         val serviceIntent = Intent(this, IslandOverlayService::class.java)
         try {
             stopService(serviceIntent)
@@ -46,22 +48,27 @@ class IslandAccessibilityService : AccessibilityService() {
 
         val prevPkg = currentForegroundPackage
         val eventPkg = event.packageName?.toString()
-        if (!eventPkg.isNullOrEmpty() &&
-            eventPkg != packageName &&
-            !eventPkg.contains("systemui") &&
-            !eventPkg.contains("inputmethod")) {
-            currentForegroundPackage = eventPkg
+
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (!eventPkg.isNullOrEmpty() &&
+                eventPkg != packageName &&
+                !eventPkg.contains("systemui") &&
+                !eventPkg.contains("inputmethod")) {
+                currentForegroundPackage = eventPkg
+            } else {
+                resolveForegroundPackage()
+            }
         } else {
             resolveForegroundPackage()
         }
 
-        if (currentForegroundPackage != prevPkg) {
+        if (currentForegroundPackage.isNotEmpty() && currentForegroundPackage != prevPkg) {
             sendBroadcast(Intent("com.cmf.dynamicisland.FOREGROUND_CHANGED").setPackage(packageName))
         }
 
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
             event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-            if (eventPkg != packageName) {
+            if (!eventPkg.isNullOrEmpty() && eventPkg != packageName) {
                 onScreenTouchedOutside?.invoke()
             }
         }
@@ -72,5 +79,6 @@ class IslandAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         super.onDestroy()
         instance = null
+        onScreenTouchedOutside = null
     }
 }
