@@ -8,6 +8,7 @@ import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.app.usage.UsageStatsManager
 import android.bluetooth.BluetoothAdapter
@@ -39,11 +40,11 @@ import android.transition.ChangeBounds
 import android.transition.Fade
 import android.transition.TransitionManager
 import android.transition.TransitionSet
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
@@ -71,7 +72,7 @@ class IslandOverlayService : Service() {
         val sourcePkg: String,
         val art: Bitmap? = null,
         val expiresAt: Long = 0L,
-        val progress: Int = -1 // 0..100 for Delivery/Ride/Timer, -1 if none
+        val progress: Int = -1
     )
 
     private var windowManager: WindowManager? = null
@@ -145,10 +146,9 @@ class IslandOverlayService : Service() {
 
     private val mediaCallback = object : MediaController.Callback() {
         override fun onPlaybackStateChanged(state: PlaybackState?) {
-            if (state?.state == PlaybackState.STATE_PLAYING || state?.state == PlaybackState.STATE_BUFFERING) {
+            val st = state?.state
+            if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING || st == PlaybackState.STATE_CONNECTING) {
                 lastPlayingTimestamp = System.currentTimeMillis()
-            } else if (state?.state != PlaybackState.STATE_PAUSED) {
-                dismissedSongTitle = null
             }
             syncSystemItems()
             renderIsland(animateBounds = false)
@@ -158,6 +158,7 @@ class IslandOverlayService : Service() {
             val newTitle = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
             if (newTitle != null && newTitle != dismissedSongTitle) {
                 dismissedSongTitle = null
+                lastPlayingTimestamp = System.currentTimeMillis()
             }
             syncSystemItems()
             renderIsland(animateBounds = false)
@@ -273,13 +274,22 @@ class IslandOverlayService : Service() {
 
         val state = activeController?.playbackState?.state
         val now = System.currentTimeMillis()
-        if (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING) {
+        val isActiveState = state == PlaybackState.STATE_PLAYING ||
+            state == PlaybackState.STATE_BUFFERING ||
+            state == PlaybackState.STATE_CONNECTING ||
+            state == PlaybackState.STATE_FAST_FORWARDING ||
+            state == PlaybackState.STATE_REWINDING ||
+            state == PlaybackState.STATE_SKIPPING_TO_NEXT ||
+            state == PlaybackState.STATE_SKIPPING_TO_PREVIOUS
+
+        if (isActiveState) {
             lastPlayingTimestamp = now
         }
-        val isTransitioning = (state == PlaybackState.STATE_PAUSED || state == PlaybackState.STATE_STOPPED || state == null) &&
-            (now - lastPlayingTimestamp in 1..6_000L)
 
-        if (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING || isTransitioning) {
+        // పాట మారుతున్నప్పుడు లేదా క్యూ ముగిసినప్పుడు 10 సెకన్ల పాటు ఆగిపోకుండా రక్షణ
+        val isTransitioning = !isActiveState && (now - lastPlayingTimestamp in 1..10_000L)
+
+        if (isActiveState || isTransitioning) {
             val meta = activeController?.metadata
             val songTitle = meta?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "Music"
             if (songTitle != dismissedSongTitle) {
@@ -340,7 +350,6 @@ class IslandOverlayService : Service() {
 
         val density = resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
-        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
         val host = FrameLayout(this).apply {
             visibility = View.GONE
@@ -362,6 +371,8 @@ class IslandOverlayService : Service() {
             elevation = dp(10).toFloat()
             setPadding(dp(15), dp(10), dp(15), dp(10))
             minimumHeight = dp(42)
+            isClickable = true
+            isFocusable = false
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -459,150 +470,112 @@ class IslandOverlayService : Service() {
         rootContainer.addView(expandedStackContainer)
         host.addView(rootContainer)
 
-        var downRawX = 0f
-        var downRawY = 0f
-        var isSwiping = false
-        var isLongPressTriggered = false
+        // Built-in GestureDetector for 100% reliable Single Tap, Long Press, and Fling/Swipe
+        val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean {
+                rootContainer.animate().cancel()
+                rootContainer.pivotX = rootContainer.width / 2f
+                rootContainer.pivotY = rootContainer.height / 2f
+                rootContainer.animate().scaleX(0.95f).scaleY(0.95f).setDuration(80).start()
+                return true
+            }
 
-        val longPressRunnable = Runnable {
-            if (!isSwiping) {
-                isLongPressTriggered = true
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                rootContainer.animate().scaleX(1f).scaleY(1f).setDuration(100).start()
+                rootContainer.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                val visibleList = getVisibleItems()
+                if (isExpanded) {
+                    isExpanded = false
+                    renderIsland(animateBounds = true)
+                } else if (visibleList.isNotEmpty()) {
+                    val current = visibleList[activeIndex.coerceIn(0, visibleList.size - 1)]
+                    openItemApp(current)
+                }
+                return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
                 rootContainer.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 rootContainer.scaleX = 1f
                 rootContainer.scaleY = 1f
                 isExpanded = !isExpanded
                 renderIsland(animateBounds = true)
             }
-        }
+
+            override fun onFling(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                velocityX: Float,
+                velocityY: Float
+            ): Boolean {
+                val diffX = e2.x - (e1?.x ?: e2.x)
+                val diffY = e2.y - (e1?.y ?: e2.y)
+                if (abs(diffX) > abs(diffY) * 1.5f && abs(diffX) > dp(60) && abs(velocityX) > 250f) {
+                    val dir = if (diffX > 0) 1f else -1f
+                    val visibleList = getVisibleItems()
+                    if (visibleList.size > 1) {
+                        rootContainer.animate()
+                            .translationX(dir * dp(120).toFloat())
+                            .alpha(0f)
+                            .setDuration(140)
+                            .setListener(object : AnimatorListenerAdapter() {
+                                override fun onAnimationEnd(animation: Animator) {
+                                    rootContainer.animate().setListener(null)
+                                    activeIndex = if (diffX < 0) {
+                                        (activeIndex + 1) % visibleList.size
+                                    } else {
+                                        (activeIndex - 1 + visibleList.size) % visibleList.size
+                                    }
+                                    rootContainer.translationX = -dir * dp(100).toFloat()
+                                    renderIsland(animateBounds = false)
+                                    rootContainer.animate()
+                                        .translationX(0f)
+                                        .alpha(1f)
+                                        .scaleX(1f)
+                                        .scaleY(1f)
+                                        .setDuration(240)
+                                        .setInterpolator(OvershootInterpolator(1.1f))
+                                        .start()
+                                }
+                            })
+                            .start()
+                    } else if (visibleList.size == 1) {
+                        val targetItem = visibleList[0]
+                        rootContainer.animate()
+                            .translationX(dir * dp(260).toFloat())
+                            .alpha(0f)
+                            .setDuration(200)
+                            .setListener(object : AnimatorListenerAdapter() {
+                                override fun onAnimationEnd(animation: Animator) {
+                                    rootContainer.animate().setListener(null)
+                                    rootContainer.translationX = 0f
+                                    rootContainer.alpha = 1f
+                                    rootContainer.scaleX = 1f
+                                    rootContainer.scaleY = 1f
+                                    removeItem(targetItem)
+                                }
+                            })
+                            .start()
+                    }
+                    return true
+                }
+                return false
+            }
+        })
 
         rootContainer.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_OUTSIDE -> {
-                    if (isExpanded) {
-                        isExpanded = false
-                        renderIsland(animateBounds = true)
-                    }
-                    true
+            if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                if (isExpanded) {
+                    isExpanded = false
+                    renderIsland(animateBounds = true)
                 }
-                MotionEvent.ACTION_DOWN -> {
-                    v.animate().cancel()
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    isSwiping = false
-                    isLongPressTriggered = false
-                    v.pivotX = v.width / 2f
-                    v.pivotY = v.height / 2f
-                    v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(80).start()
-                    handler.postDelayed(longPressRunnable, 340L)
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val deltaX = event.rawX - downRawX
-                    val deltaY = event.rawY - downRawY
-                    if (abs(deltaX) > touchSlop * 2 && abs(deltaX) > abs(deltaY) * 1.4f) {
-                        handler.removeCallbacks(longPressRunnable)
-                        if (!isSwiping) {
-                            v.animate().cancel()
-                            v.scaleX = 1f
-                            v.scaleY = 1f
-                            v.translationY = 0f
-                            isSwiping = true
-                        }
-                        v.translationX = deltaX
-                        v.alpha = (1f - (abs(deltaX) / dp(240).toFloat())).coerceIn(0.3f, 1f)
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    handler.removeCallbacks(longPressRunnable)
-                    v.animate().cancel()
-                    val deltaX = event.rawX - downRawX
-                    val visibleList = getVisibleItems()
-
-                    if (isLongPressTriggered) {
-                        v.scaleX = 1f
-                        v.scaleY = 1f
-                        return@setOnTouchListener true
-                    }
-
-                    if (isSwiping && abs(deltaX) > dp(65)) {
-                        val dir = if (deltaX > 0) 1f else -1f
-                        if (visibleList.size > 1) {
-                            v.animate()
-                                .translationX(dir * dp(120).toFloat())
-                                .alpha(0f)
-                                .setDuration(140)
-                                .setInterpolator(DecelerateInterpolator())
-                                .setListener(object : AnimatorListenerAdapter() {
-                                    override fun onAnimationEnd(animation: Animator) {
-                                        v.animate().setListener(null)
-                                        activeIndex = if (deltaX < 0) {
-                                            (activeIndex + 1) % visibleList.size
-                                        } else {
-                                            (activeIndex - 1 + visibleList.size) % visibleList.size
-                                        }
-                                        v.translationX = -dir * dp(100).toFloat()
-                                        renderIsland(animateBounds = false)
-                                        v.animate()
-                                            .translationX(0f)
-                                            .alpha(1f)
-                                            .scaleX(1f)
-                                            .scaleY(1f)
-                                            .setDuration(250)
-                                            .setInterpolator(OvershootInterpolator(1.1f))
-                                            .start()
-                                    }
-                                })
-                                .start()
-                        } else if (visibleList.size == 1) {
-                            val targetItem = visibleList[0]
-                            v.animate()
-                                .translationX(dir * dp(260).toFloat())
-                                .alpha(0f)
-                                .setDuration(200)
-                                .setInterpolator(DecelerateInterpolator())
-                                .setListener(object : AnimatorListenerAdapter() {
-                                    override fun onAnimationEnd(animation: Animator) {
-                                        v.animate().setListener(null)
-                                        v.translationX = 0f
-                                        v.alpha = 1f
-                                        v.scaleX = 1f
-                                        v.scaleY = 1f
-                                        removeItem(targetItem)
-                                    }
-                                })
-                                .start()
-                        } else {
-                            v.animate().translationX(0f).alpha(1f).scaleX(1f).scaleY(1f).setDuration(180).start()
-                        }
-                    } else if (isSwiping) {
-                        v.animate()
-                            .translationX(0f)
-                            .alpha(1f)
-                            .scaleX(1f)
-                            .scaleY(1f)
-                            .setDuration(220)
-                            .setInterpolator(OvershootInterpolator(1.2f))
-                            .start()
-                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
-                        v.scaleX = 1f
-                        v.scaleY = 1f
-                        v.translationX = 0f
-                        v.alpha = 1f
-                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        if (isExpanded) {
-                            isExpanded = false
-                            renderIsland(animateBounds = true)
-                        } else if (visibleList.isNotEmpty()) {
-                            val current = visibleList[activeIndex.coerceIn(0, visibleList.size - 1)]
-                            openItemApp(current)
-                        }
-                    }
-                    isSwiping = false
-                    true
-                }
-                else -> false
+                return@setOnTouchListener true
             }
+            val handled = gestureDetector.onTouchEvent(event)
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+            }
+            handled || true
         }
 
         attachWindowSafely()
@@ -774,6 +747,7 @@ class IslandOverlayService : Service() {
             return
         }
 
+        // 1. Media Session PendingIntent (అత్యంత వేగంగా మరియు Android 14/15 లో బ్లాక్ అవ్వకుండా పనిచేస్తుంది)
         if (item.type == "MUSIC") {
             try {
                 val sessionIntent = activeController?.sessionActivity
@@ -785,6 +759,7 @@ class IslandOverlayService : Service() {
             } catch (_: Exception) {}
         }
 
+        // 2. Package Launch via PendingIntent (Android 14/15 Background Activity Launch రెస్ట్రిక్షన్ దాటడానికి)
         val pkgToOpen = when (item.type) {
             "WHATSAPP" -> "com.whatsapp"
             "TELEGRAM" -> "org.telegram.messenger"
@@ -799,14 +774,20 @@ class IslandOverlayService : Service() {
             if (launch != null) {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 try {
-                    val accCtx = IslandAccessibilityService.instance
-                    if (accCtx != null) {
-                        accCtx.startActivity(launch)
-                    } else {
-                        startActivity(launch)
-                    }
+                    val pi = PendingIntent.getActivity(
+                        this,
+                        pkgToOpen.hashCode(),
+                        launch,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    pi.send()
                     isExpanded = false
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                    try {
+                        startActivity(launch)
+                        isExpanded = false
+                    } catch (_: Exception) {}
+                }
             }
         }
     }
