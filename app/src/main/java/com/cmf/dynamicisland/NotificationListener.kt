@@ -1,12 +1,17 @@
 package com.cmf.dynamicisland
 
 import android.app.Notification
+import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 
 class NotificationListener : NotificationListenerService() {
+
+    companion object {
+        var latestCallContentIntent: PendingIntent? = null
+    }
 
     private fun resolveEventType(pkg: String, title: String, text: String, isOngoing: Boolean): String? {
         val lowerPkg = pkg.lowercase()
@@ -82,6 +87,10 @@ class NotificationListener : NotificationListenerService() {
         val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
         val type = resolveEventType(pkg, title, text, isOngoing) ?: return
 
+        if (type == "CALL") {
+            latestCallContentIntent = notification.contentIntent
+        }
+
         val progress = extras.getInt(Notification.EXTRA_PROGRESS, -1)
         val progressMax = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 100)
         val normalizedProgress = if (progress >= 0 && progressMax > 0) {
@@ -113,6 +122,10 @@ class NotificationListener : NotificationListenerService() {
         val text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
 
         val type = resolveEventType(pkg, title, text, isOngoing = true) ?: return
+
+        if (type == "CALL") {
+            latestCallContentIntent = null
+        }
 
         val intent = Intent("com.cmf.dynamicisland.REMOVE_EVENT").apply {
             setPackage(packageName)
