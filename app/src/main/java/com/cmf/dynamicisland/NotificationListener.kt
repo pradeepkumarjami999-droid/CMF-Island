@@ -20,7 +20,14 @@ class NotificationListener : NotificationListenerService() {
         return null
     }
 
-    private fun resolveEventType(pkg: String, title: String, text: String, isOngoing: Boolean): String? {
+    private fun resolveEventType(
+        pkg: String,
+        title: String,
+        text: String,
+        isOngoing: Boolean,
+        hasChronometer: Boolean,
+        hasTimerActions: Boolean
+    ): String? {
         val lowerPkg = pkg.lowercase()
         val combinedText = "$title $text".lowercase()
 
@@ -46,7 +53,13 @@ class NotificationListener : NotificationListenerService() {
             lowerPkg.contains("instagram") -> "INSTAGRAM"
             lowerPkg.contains("messaging") || lowerPkg.contains("mms") || lowerPkg.contains("sms") -> "SMS"
             lowerPkg.contains("deskclock") || lowerPkg.contains("clock") -> {
-                if (isOngoing) "TIMER" else null
+                if (isOngoing || hasChronometer || hasTimerActions ||
+                    combinedText.contains("timer") || combinedText.contains("stopwatch")
+                ) {
+                    "TIMER"
+                } else {
+                    null
+                }
             }
             else -> null
         }
@@ -80,19 +93,25 @@ class NotificationListener : NotificationListenerService() {
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim() ?: ""
         val shortText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
 
-        val title = rawTitle.ifEmpty { subText }
+        val title = rawTitle.ifEmpty { subText }.ifEmpty { shortText }
         if (title.isEmpty()) return
 
         val text = when {
             bigText.isNotEmpty() -> bigText
-            shortText.isNotEmpty() -> shortText
+            shortText.isNotEmpty() && shortText != title -> shortText
             else -> subText
         }
 
-        val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
-        var type = resolveEventType(pkg, title, text, isOngoing) ?: return
+        val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0 ||
+            (notification.flags and Notification.FLAG_NO_CLEAR) != 0
+        val hasChronometer = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false)
+        val hasTimerActions = notification.actions?.any {
+            val a = it.title?.toString()?.lowercase() ?: ""
+            a.contains("pause") || a.contains("resume") || a.contains("add 1") || a.contains("stop")
+        } == true
 
-        // SMS లేదా WhatsApp లో OTP ఉంటే దాన్ని ప్రత్యేక "OTP" కార్డ్‌గా మార్చడం
+        var type = resolveEventType(pkg, title, text, isOngoing, hasChronometer, hasTimerActions) ?: return
+
         var otpCode: String? = null
         if (type == "SMS" || type == "WHATSAPP") {
             otpCode = extractOtp(title, text)
@@ -109,16 +128,24 @@ class NotificationListener : NotificationListenerService() {
             -1
         }
 
+        val displayTitle = if (type == "OTP") {
+            "OTP: $otpCode"
+        } else if (type == "TIMER") {
+            text.ifEmpty { "Timer" }
+        } else {
+            title
+        }
+
         val intent = Intent("com.cmf.dynamicisland.LIVE_EVENT").apply {
             setPackage(packageName)
             putExtra("type", type)
-            putExtra("title", if (type == "OTP") "OTP: $otpCode" else title)
-            putExtra("text", text)
+            putExtra("title", displayTitle)
+            putExtra("text", if (type == "TIMER") title else text)
             putExtra("pkg", pkg)
             putExtra("progress", normalizedProgress)
             putExtra("otpCode", otpCode ?: "")
             putExtra("whenTime", notification.`when`)
-            putExtra("usesChronometer", extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false))
+            putExtra("usesChronometer", hasChronometer)
             putExtra("chronometerCountDown", extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false))
         }
         sendBroadcast(intent)
@@ -135,7 +162,12 @@ class NotificationListener : NotificationListenerService() {
         val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
         val text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
 
-        val type = resolveEventType(pkg, title, text, isOngoing = true) ?: return
+        val type = resolveEventType(
+            pkg, title, text,
+            isOngoing = true,
+            hasChronometer = true,
+            hasTimerActions = true
+        ) ?: return
 
         val intent = Intent("com.cmf.dynamicisland.REMOVE_EVENT").apply {
             setPackage(packageName)
