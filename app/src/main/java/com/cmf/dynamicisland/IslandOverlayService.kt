@@ -4,6 +4,7 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
 import android.animation.PropertyValuesHolder
+import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -38,6 +39,7 @@ import android.transition.Fade
 import android.transition.TransitionManager
 import android.transition.TransitionSet
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -47,6 +49,8 @@ import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.Space
 import android.widget.TextView
 import kotlin.math.abs
@@ -60,7 +64,8 @@ class IslandOverlayService : Service() {
         val subtitle: String,
         val sourcePkg: String,
         val art: Bitmap? = null,
-        val expiresAt: Long = 0L
+        val expiresAt: Long = 0L,
+        val progress: Int = -1 // 0..100 for Delivery/Ride/Timer, -1 if none
     )
 
     private var windowManager: WindowManager? = null
@@ -75,6 +80,9 @@ class IslandOverlayService : Service() {
     private lateinit var leftIcon: ImageView
     private lateinit var leftBadgeText: TextView
     private lateinit var rightBadgeText: TextView
+    private lateinit var waveformContainer: LinearLayout
+    private val waveBars = mutableListOf<View>()
+    private var waveAnimator: ValueAnimator? = null
 
     private lateinit var expandedStackContainer: LinearLayout
 
@@ -87,6 +95,8 @@ class IslandOverlayService : Service() {
     private var activeController: MediaController? = null
     private var wasCharging = false
     private var isTorchOn = false
+    private var maxTorchStrength = 1
+    private var currentTorchStrength = 1
     private var rearCameraId: String? = null
     private lateinit var cameraManager: CameraManager
 
@@ -108,6 +118,7 @@ class IslandOverlayService : Service() {
         override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
             if (cameraId == rearCameraId) {
                 isTorchOn = enabled
+                if (!enabled) currentTorchStrength = 1
                 syncSystemItems()
                 renderIsland(animateBounds = true)
             }
@@ -179,16 +190,21 @@ class IslandOverlayService : Service() {
                     val type = intent.getStringExtra("type") ?: return
                     val title = intent.getStringExtra("title") ?: return
                     val text = intent.getStringExtra("text") ?: ""
+                    val progress = intent.getIntExtra("progress", -1)
                     val pkg = intent.getStringExtra("pkg") ?: when (type) {
                         "WHATSAPP" -> "com.whatsapp"
                         "TELEGRAM" -> "org.telegram"
                         "INSTAGRAM" -> "com.instagram"
+                        "NAVIGATION" -> "com.google.android.apps.maps"
                         "SMS" -> "messaging"
                         else -> ""
                     }
-                    val persistent = type in setOf("WHATSAPP", "TELEGRAM", "INSTAGRAM", "SMS", "CALL")
-                    val expiry = if (persistent) 0L else System.currentTimeMillis() + 5000L
-                    upsertItem(IslandItem("MSG_$type", type, title, text, pkg, expiresAt = expiry))
+                    val persistentTypes = setOf(
+                        "WHATSAPP", "TELEGRAM", "INSTAGRAM", "SMS", "CALL",
+                        "NAVIGATION", "DELIVERY", "TIMER", "RECORDING"
+                    )
+                    val expiry = if (type in persistentTypes) 0L else System.currentTimeMillis() + 5000L
+                    upsertItem(IslandItem("MSG_$type", type, title, text, pkg, expiresAt = expiry, progress = progress))
                 }
                 "com.cmf.dynamicisland.REMOVE_EVENT" -> {
                     val type = intent.getStringExtra("type") ?: return
@@ -230,7 +246,8 @@ class IslandOverlayService : Service() {
         items.removeAll { it.id == "TORCH" || it.id == "MUSIC" }
 
         if (isTorchOn) {
-            items.add(0, IslandItem("TORCH", "TORCH", "Torch ON", "Tap to turn off", ""))
+            val sub = if (maxTorchStrength > 1) "Hold to adjust brightness" else "Tap to turn off"
+            items.add(0, IslandItem("TORCH", "TORCH", "Torch ON", sub, ""))
         }
 
         val isPlaying = activeController?.playbackState?.state == PlaybackState.STATE_PLAYING
@@ -283,6 +300,12 @@ class IslandOverlayService : Service() {
                 cameraManager.getCameraCharacteristics(id)
                     .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             }
+            rearCameraId?.let { id ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    maxTorchStrength = cameraManager.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL) ?: 1
+                }
+            }
             cameraManager.registerTorchCallback(torchCallback, handler)
         } catch (_: Exception) {}
 
@@ -294,6 +317,7 @@ class IslandOverlayService : Service() {
             visibility = View.GONE
             clipChildren = false
             clipToPadding = false
+            setPadding(dp(24), 0, dp(24), dp(12)) // Extra room for smooth horizontal swipe animation
         }
         windowHost = host
 
@@ -367,7 +391,29 @@ class IslandOverlayService : Service() {
             maxLines = 1
         }
 
+        // Animated Audio Waveform Bars for Music
+        waveformContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        waveBars.clear()
+        for (i in 0 until 4) {
+            val bar = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(3), dp(14)).apply {
+                    setMargins(dp(2), 0, 0, 0)
+                }
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(2).toFloat()
+                    setColor(Color.parseColor("#4ADE80"))
+                }
+            }
+            waveBars.add(bar)
+            waveformContainer.addView(bar)
+        }
+
         rightBox.addView(rightBadgeText)
+        rightBox.addView(waveformContainer)
 
         compactRow.addView(leftBox)
         compactRow.addView(cameraGap)
@@ -387,6 +433,18 @@ class IslandOverlayService : Service() {
 
         var downRawX = 0f
         var isSwiping = false
+        var isLongPressTriggered = false
+
+        val longPressRunnable = Runnable {
+            if (!isSwiping) {
+                isLongPressTriggered = true
+                rootContainer.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                rootContainer.scaleX = 1f
+                rootContainer.scaleY = 1f
+                isExpanded = !isExpanded
+                renderIsland(animateBounds = true)
+            }
+        }
 
         rootContainer.setOnTouchListener { v, event ->
             when (event.actionMasked) {
@@ -401,14 +459,17 @@ class IslandOverlayService : Service() {
                     v.animate().cancel()
                     downRawX = event.rawX
                     isSwiping = false
+                    isLongPressTriggered = false
                     v.pivotX = v.width / 2f
                     v.pivotY = v.height / 2f
                     v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(80).start()
+                    handler.postDelayed(longPressRunnable, 320L) // iPhone-style Touch & Hold to expand
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val deltaX = event.rawX - downRawX
                     if (abs(deltaX) > touchSlop) {
+                        handler.removeCallbacks(longPressRunnable)
                         if (!isSwiping) {
                             v.animate().cancel()
                             v.scaleX = 1f
@@ -417,21 +478,29 @@ class IslandOverlayService : Service() {
                             isSwiping = true
                         }
                         v.translationX = deltaX
-                        v.alpha = (1f - (abs(deltaX) / dp(260).toFloat())).coerceIn(0.25f, 1f)
+                        v.alpha = (1f - (abs(deltaX) / dp(220).toFloat())).coerceIn(0.25f, 1f)
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    handler.removeCallbacks(longPressRunnable)
                     v.animate().cancel()
                     val deltaX = event.rawX - downRawX
                     val visibleList = getVisibleItems()
+
+                    if (isLongPressTriggered) {
+                        v.scaleX = 1f
+                        v.scaleY = 1f
+                        return@setOnTouchListener true
+                    }
+
                     if (isSwiping && abs(deltaX) > dp(36)) {
                         val dir = if (deltaX > 0) 1f else -1f
                         if (visibleList.size > 1) {
                             v.animate()
-                                .translationX(dir * dp(150).toFloat())
+                                .translationX(dir * dp(120).toFloat())
                                 .alpha(0f)
-                                .setDuration(150)
+                                .setDuration(140)
                                 .setInterpolator(DecelerateInterpolator())
                                 .setListener(object : AnimatorListenerAdapter() {
                                     override fun onAnimationEnd(animation: Animator) {
@@ -441,14 +510,14 @@ class IslandOverlayService : Service() {
                                         } else {
                                             (activeIndex - 1 + visibleList.size) % visibleList.size
                                         }
-                                        v.translationX = -dir * dp(120).toFloat()
+                                        v.translationX = -dir * dp(100).toFloat()
                                         renderIsland(animateBounds = false)
                                         v.animate()
                                             .translationX(0f)
                                             .alpha(1f)
                                             .scaleX(1f)
                                             .scaleY(1f)
-                                            .setDuration(260)
+                                            .setDuration(250)
                                             .setInterpolator(OvershootInterpolator(1.1f))
                                             .start()
                                     }
@@ -457,9 +526,9 @@ class IslandOverlayService : Service() {
                         } else if (visibleList.size == 1) {
                             val targetItem = visibleList[0]
                             v.animate()
-                                .translationX(dir * dp(320).toFloat())
+                                .translationX(dir * dp(260).toFloat())
                                 .alpha(0f)
-                                .setDuration(220)
+                                .setDuration(200)
                                 .setInterpolator(DecelerateInterpolator())
                                 .setListener(object : AnimatorListenerAdapter() {
                                     override fun onAnimationEnd(animation: Animator) {
@@ -481,16 +550,22 @@ class IslandOverlayService : Service() {
                             .alpha(1f)
                             .scaleX(1f)
                             .scaleY(1f)
-                            .setDuration(240)
+                            .setDuration(220)
                             .setInterpolator(OvershootInterpolator(1.2f))
                             .start()
-                    } else {
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        // Single Tap: Open App directly when compact, or collapse when expanded
                         v.scaleX = 1f
                         v.scaleY = 1f
                         v.translationX = 0f
                         v.alpha = 1f
-                        isExpanded = !isExpanded
-                        renderIsland(animateBounds = true)
+                        if (isExpanded) {
+                            isExpanded = false
+                            renderIsland(animateBounds = true)
+                        } else if (visibleList.isNotEmpty()) {
+                            val current = visibleList[activeIndex.coerceIn(0, visibleList.size - 1)]
+                            openItemApp(current)
+                        }
                     }
                     isSwiping = false
                     true
@@ -526,6 +601,28 @@ class IslandOverlayService : Service() {
         setupMediaListener()
     }
 
+    private fun startWaveformAnimation() {
+        if (waveAnimator?.isRunning == true) return
+        waveAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 600L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            addUpdateListener { anim ->
+                val f = anim.animatedFraction
+                waveBars.forEachIndexed { idx, bar ->
+                    val phase = ((f + idx * 0.25f) % 1f)
+                    bar.scaleY = 0.35f + (0.65f * abs(phase * 2f - 1f))
+                }
+            }
+            start()
+        }
+    }
+
+    private fun stopWaveformAnimation() {
+        waveAnimator?.cancel()
+        waveAnimator = null
+    }
+
     private fun attachWindowSafely() {
         if (isWindowAttached) return
         val host = windowHost ?: return
@@ -538,7 +635,7 @@ class IslandOverlayService : Service() {
         val overlayType = when {
             accService != null -> WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
             canDrawOverlay -> WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            else -> return // Wait until Accessibility Service connects instead of crashing!
+            else -> return
         }
 
         val wm = (accService?.getSystemService(WINDOW_SERVICE) ?: getSystemService(WINDOW_SERVICE)) as WindowManager
@@ -555,8 +652,9 @@ class IslandOverlayService : Service() {
             baseFlags
         }
 
+        // WRAP_CONTENT keeps status bar touches outside the capsule completely unblocked!
         windowParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType,
             finalFlags,
@@ -632,6 +730,7 @@ class IslandOverlayService : Service() {
             "WHATSAPP" -> "com.whatsapp"
             "TELEGRAM" -> "org.telegram.messenger"
             "INSTAGRAM" -> "com.instagram.android"
+            "NAVIGATION" -> "com.google.android.apps.maps"
             else -> item.sourcePkg
         }
         if (pkgToOpen.isNotEmpty()) {
@@ -680,6 +779,7 @@ class IslandOverlayService : Service() {
         val visibleList = getVisibleItems()
 
         if (visibleList.isEmpty()) {
+            stopWaveformAnimation()
             animateHide()
             return
         }
@@ -692,6 +792,7 @@ class IslandOverlayService : Service() {
         }
 
         if (isExpanded) {
+            stopWaveformAnimation()
             pillBackground.cornerRadius = 28f * density
             compactRow.visibility = View.GONE
             expandedStackContainer.visibility = View.VISIBLE
@@ -735,6 +836,9 @@ class IslandOverlayService : Service() {
                                 "MUSIC" -> android.R.drawable.ic_media_play
                                 "CALL" -> android.R.drawable.sym_action_call
                                 "TORCH" -> android.R.drawable.ic_menu_view
+                                "NAVIGATION" -> android.R.drawable.ic_dialog_map
+                                "TIMER" -> android.R.drawable.ic_lock_idle_alarm
+                                "RECORDING" -> android.R.drawable.presence_video_busy
                                 else -> android.R.drawable.sym_action_chat
                             }
                         )
@@ -752,10 +856,11 @@ class IslandOverlayService : Service() {
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(
                         when (item.type) {
-                            "WHATSAPP" -> Color.parseColor("#4ADE80")
-                            "TELEGRAM" -> Color.parseColor("#38BDF8")
+                            "WHATSAPP", "DELIVERY" -> Color.parseColor("#4ADE80")
+                            "TELEGRAM", "NAVIGATION" -> Color.parseColor("#38BDF8")
                             "INSTAGRAM" -> Color.parseColor("#F472B6")
-                            "TORCH" -> Color.parseColor("#FACC15")
+                            "TORCH", "TIMER" -> Color.parseColor("#FACC15")
+                            "RECORDING" -> Color.parseColor("#EF4444")
                             else -> Color.WHITE
                         }
                     )
@@ -786,6 +891,45 @@ class IslandOverlayService : Service() {
                 topLine.addView(textCol)
                 topLine.addView(closeBtn)
                 row.addView(topLine)
+
+                // Live Progress Bar for Delivery / Ride / Timer
+                if (item.progress in 0..100) {
+                    val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                        max = 100
+                        progress = item.progress
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, dp(6)
+                        ).apply { setMargins(0, dp(8), 0, dp(2)) }
+                    }
+                    row.addView(progressBar)
+                }
+
+                // Flashlight Brightness Slider (Android 13+)
+                if (item.type == "TORCH" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && maxTorchStrength > 1) {
+                    val seekBar = SeekBar(this).apply {
+                        max = maxTorchStrength - 1
+                        progress = (currentTorchStrength - 1).coerceIn(0, maxTorchStrength - 1)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { setMargins(0, dp(8), 0, 0) }
+                        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                            override fun onProgressChanged(sb: SeekBar?, value: Int, fromUser: Boolean) {
+                                if (fromUser) {
+                                    currentTorchStrength = value + 1
+                                    try {
+                                        rearCameraId?.let { id ->
+                                            cameraManager.turnOnTorchWithStrengthLevel(id, currentTorchStrength)
+                                        }
+                                    } catch (_: Exception) {}
+                                }
+                            }
+                            override fun onStartTrackingTouch(sb: SeekBar?) {}
+                            override fun onStopTrackingTouch(sb: SeekBar?) {}
+                        })
+                    }
+                    row.addView(seekBar)
+                }
 
                 if (item.type == "MUSIC") {
                     val ctrls = LinearLayout(this).apply {
@@ -818,33 +962,50 @@ class IslandOverlayService : Service() {
                         "MUSIC" -> android.R.drawable.ic_media_play
                         "CALL" -> android.R.drawable.sym_action_call
                         "TORCH" -> android.R.drawable.ic_menu_view
+                        "NAVIGATION" -> android.R.drawable.ic_dialog_map
+                        "TIMER" -> android.R.drawable.ic_lock_idle_alarm
+                        "RECORDING" -> android.R.drawable.presence_video_busy
                         else -> android.R.drawable.sym_action_chat
                     }
                 )
             }
 
             leftBadgeText.text = current.title
-            rightBadgeText.text = if (visibleList.size > 1) {
-                "+${visibleList.size - 1}"
-            } else if (current.id == "BAT") {
-                current.subtitle
+
+            if (current.type == "MUSIC" && visibleList.size == 1) {
+                rightBadgeText.visibility = View.GONE
+                waveformContainer.visibility = View.VISIBLE
+                startWaveformAnimation()
             } else {
-                when (current.type) {
-                    "WHATSAPP" -> "WA"
-                    "TELEGRAM" -> "TG"
-                    "INSTAGRAM" -> "IG"
-                    "TORCH" -> "OFF"
-                    "MUSIC" -> "PLAY"
-                    else -> ""
+                stopWaveformAnimation()
+                waveformContainer.visibility = View.GONE
+                rightBadgeText.visibility = View.VISIBLE
+                rightBadgeText.text = if (visibleList.size > 1) {
+                    "+${visibleList.size - 1}"
+                } else if (current.id == "BAT") {
+                    current.subtitle
+                } else {
+                    when (current.type) {
+                        "WHATSAPP" -> "WA"
+                        "TELEGRAM" -> "TG"
+                        "INSTAGRAM" -> "IG"
+                        "TORCH" -> "OFF"
+                        "NAVIGATION" -> "NAV"
+                        "TIMER" -> "TIME"
+                        "RECORDING" -> "REC"
+                        else -> ""
+                    }
                 }
             }
+
             rightBadgeText.setTextColor(
                 when {
                     current.id == "BAT" -> Color.parseColor("#4ADE80")
-                    current.type == "WHATSAPP" -> Color.parseColor("#4ADE80")
-                    current.type == "TELEGRAM" -> Color.parseColor("#38BDF8")
+                    current.type == "WHATSAPP" || current.type == "DELIVERY" -> Color.parseColor("#4ADE80")
+                    current.type == "TELEGRAM" || current.type == "NAVIGATION" -> Color.parseColor("#38BDF8")
                     current.type == "INSTAGRAM" -> Color.parseColor("#F472B6")
-                    current.type == "TORCH" -> Color.parseColor("#FACC15")
+                    current.type == "TORCH" || current.type == "TIMER" -> Color.parseColor("#FACC15")
+                    current.type == "RECORDING" -> Color.parseColor("#EF4444")
                     else -> Color.parseColor("#E4E4E7")
                 }
             )
@@ -951,6 +1112,7 @@ class IslandOverlayService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopWaveformAnimation()
         handler.removeCallbacksAndMessages(null)
         try { cameraManager.unregisterTorchCallback(torchCallback) } catch (_: Exception) {}
         try { activeController?.unregisterCallback(mediaCallback) } catch (_: Exception) {}
