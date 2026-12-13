@@ -2,6 +2,7 @@ package com.cmf.dynamicisland
 
 import android.app.Notification
 import android.content.Intent
+import android.os.Build
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 
@@ -40,11 +41,28 @@ class NotificationListener : NotificationListenerService() {
         }
     }
 
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        if (!IslandOverlayService.isRunning) {
+            try {
+                val serviceIntent = Intent(this, IslandOverlayService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(serviceIntent)
+                } else {
+                    startService(serviceIntent)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val pkg = sbn?.packageName ?: return
         if (pkg == packageName) return
 
         val notification = sbn.notification ?: return
+        // గ్రూప్ సమ్మరీ డూప్లికేట్ నోటిఫికేషన్‌లను వదిలేయడం
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+
         val extras = notification.extras ?: return
 
         val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
@@ -87,7 +105,10 @@ class NotificationListener : NotificationListenerService() {
         val pkg = sbn?.packageName ?: return
         if (pkg == packageName) return
 
-        val extras = sbn.notification?.extras
+        val notification = sbn.notification ?: return
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+
+        val extras = notification.extras
         val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
         val text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
 
