@@ -5,6 +5,7 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
 import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -35,6 +36,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.telecom.TelecomManager
 import android.text.TextUtils
 import android.transition.ChangeBounds
 import android.transition.Fade
@@ -62,6 +64,22 @@ class IslandOverlayService : Service() {
     companion object {
         @Volatile
         var isRunning = false
+        private var activeHostRef: FrameLayout? = null
+        private var activeWmRef: WindowManager? = null
+
+        fun removeAnyExistingOverlay() {
+            val oldHost = activeHostRef
+            val oldWm = activeWmRef
+            if (oldHost != null && oldWm != null) {
+                try {
+                    oldWm.removeViewImmediate(oldHost)
+                } catch (_: Exception) {
+                    try { oldWm.removeView(oldHost) } catch (_: Exception) {}
+                }
+            }
+            activeHostRef = null
+            activeWmRef = null
+        }
     }
 
     data class IslandItem(
@@ -286,7 +304,6 @@ class IslandOverlayService : Service() {
             lastPlayingTimestamp = now
         }
 
-        // పాట మారుతున్నప్పుడు లేదా క్యూ ముగిసినప్పుడు 10 సెకన్ల పాటు ఆగిపోకుండా రక్షణ
         val isTransitioning = !isActiveState && (now - lastPlayingTimestamp in 1..10_000L)
 
         if (isActiveState || isTransitioning) {
@@ -321,6 +338,7 @@ class IslandOverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        removeAnyExistingOverlay()
         isRunning = true
         startForegroundNotification()
 
@@ -470,7 +488,6 @@ class IslandOverlayService : Service() {
         rootContainer.addView(expandedStackContainer)
         host.addView(rootContainer)
 
-        // Built-in GestureDetector for 100% reliable Single Tap, Long Press, and Fling/Swipe
         val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean {
                 rootContainer.animate().cancel()
@@ -630,6 +647,8 @@ class IslandOverlayService : Service() {
     private fun attachWindowSafely() {
         if (isWindowAttached) return
         val host = windowHost ?: return
+        removeAnyExistingOverlay()
+
         val density = resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
 
@@ -676,6 +695,8 @@ class IslandOverlayService : Service() {
         try {
             wm.addView(host, windowParams)
             isWindowAttached = true
+            activeHostRef = host
+            activeWmRef = wm
         } catch (_: Exception) {
             isWindowAttached = false
         }
@@ -739,6 +760,14 @@ class IslandOverlayService : Service() {
         renderIsland(animateBounds = true)
     }
 
+    private fun sendPendingIntentWithBypass(pi: PendingIntent, optionsBundle: android.os.Bundle?) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && optionsBundle != null) {
+            pi.send(this, 0, null, null, null, null, optionsBundle)
+        } else {
+            pi.send()
+        }
+    }
+
     private fun openItemApp(item: IslandItem) {
         if (item.id == "TORCH") {
             isExpanded = false
@@ -747,47 +776,82 @@ class IslandOverlayService : Service() {
             return
         }
 
-        // 1. Media Session PendingIntent (అత్యంత వేగంగా మరియు Android 14/15 లో బ్లాక్ అవ్వకుండా పనిచేస్తుంది)
+        val optionsBundle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                )
+                .toBundle()
+        } else {
+            null
+        }
+
+        if (item.type == "CALL") {
+            try {
+                val callPi = NotificationListener.latestCallContentIntent
+                if (callPi != null) {
+                    sendPendingIntentWithBypass(callPi, optionsBundle)
+                    isExpanded = false
+                    return
+                }
+            } catch (_: Exception) {}
+
+            try {
+                val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                @Suppress("DEPRECATION")
+                tm.showInCallScreen(false)
+                isExpanded = false
+                return
+            } catch (_: Exception) {}
+        }
+
         if (item.type == "MUSIC") {
             try {
                 val sessionIntent = activeController?.sessionActivity
                 if (sessionIntent != null) {
-                    sessionIntent.send()
+                    sendPendingIntentWithBypass(sessionIntent, optionsBundle)
                     isExpanded = false
                     return
                 }
             } catch (_: Exception) {}
         }
 
-        // 2. Package Launch via PendingIntent (Android 14/15 Background Activity Launch రెస్ట్రిక్షన్ దాటడానికి)
-        val pkgToOpen = when (item.type) {
-            "WHATSAPP" -> "com.whatsapp"
-            "TELEGRAM" -> "org.telegram.messenger"
-            "INSTAGRAM" -> "com.instagram.android"
-            "NAVIGATION" -> "com.google.android.apps.maps"
-            else -> item.sourcePkg.ifEmpty { activeController?.packageName ?: "" }
+        val candidatePackages = when (item.type) {
+            "WHATSAPP" -> listOf("com.whatsapp", "com.whatsapp.w4b")
+            "TELEGRAM" -> listOf("org.telegram.messenger", "org.thunderdog.challegram")
+            "INSTAGRAM" -> listOf("com.instagram.android")
+            "NAVIGATION" -> listOf("com.google.android.apps.maps")
+            "MUSIC" -> listOfNotNull(
+                activeController?.packageName,
+                item.sourcePkg.ifEmpty { null },
+                "app.revanced.android.apps.youtube.music",
+                "app.rvx.android.apps.youtube.music",
+                "com.google.android.apps.youtube.music",
+                "com.google.android.youtube"
+            )
+            else -> listOfNotNull(item.sourcePkg.ifEmpty { null })
         }
 
-        if (pkgToOpen.isNotEmpty()) {
-            val launch = packageManager.getLaunchIntentForPackage(pkgToOpen)
-                ?: packageManager.getLaunchIntentForPackage("com.google.android.apps.youtube.music")
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        for (pkg in candidatePackages) {
+            if (pkg.isBlank()) continue
+            val launch = packageManager.getLaunchIntentForPackage(pkg) ?: continue
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            try {
+                val pi = PendingIntent.getActivity(
+                    this,
+                    pkg.hashCode(),
+                    launch,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                sendPendingIntentWithBypass(pi, optionsBundle)
+                isExpanded = false
+                return
+            } catch (_: Exception) {
                 try {
-                    val pi = PendingIntent.getActivity(
-                        this,
-                        pkgToOpen.hashCode(),
-                        launch,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
-                    pi.send()
+                    IslandAccessibilityService.instance?.startActivity(launch) ?: startActivity(launch)
                     isExpanded = false
-                } catch (_: Exception) {
-                    try {
-                        startActivity(launch)
-                        isExpanded = false
-                    } catch (_: Exception) {}
-                }
+                    return
+                } catch (_: Exception) {}
             }
         }
     }
@@ -906,7 +970,7 @@ class IslandOverlayService : Service() {
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(
                         when (item.type) {
-                            "WHATSAPP", "DELIVERY" -> Color.parseColor("#4ADE80")
+                            "WHATSAPP", "DELIVERY", "CALL" -> Color.parseColor("#4ADE80")
                             "TELEGRAM", "NAVIGATION" -> Color.parseColor("#38BDF8")
                             "INSTAGRAM" -> Color.parseColor("#F472B6")
                             "TORCH", "TIMER" -> Color.parseColor("#FACC15")
@@ -1041,6 +1105,7 @@ class IslandOverlayService : Service() {
                         "NAVIGATION" -> "NAV"
                         "TIMER" -> "TIME"
                         "RECORDING" -> "REC"
+                        "CALL" -> "CALL"
                         else -> ""
                     }
                 }
@@ -1049,7 +1114,7 @@ class IslandOverlayService : Service() {
             rightBadgeText.setTextColor(
                 when {
                     current.id == "BAT" -> Color.parseColor("#4ADE80")
-                    current.type == "WHATSAPP" || current.type == "DELIVERY" -> Color.parseColor("#4ADE80")
+                    current.type == "WHATSAPP" || current.type == "DELIVERY" || current.type == "CALL" -> Color.parseColor("#4ADE80")
                     current.type == "TELEGRAM" || current.type == "NAVIGATION" -> Color.parseColor("#38BDF8")
                     current.type == "INSTAGRAM" -> Color.parseColor("#F472B6")
                     current.type == "TORCH" || current.type == "TIMER" -> Color.parseColor("#FACC15")
@@ -1189,11 +1254,7 @@ class IslandOverlayService : Service() {
         try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
         try { unregisterReceiver(bluetoothReceiver) } catch (_: Exception) {}
         try { unregisterReceiver(stateReceiver) } catch (_: Exception) {}
-        try {
-            if (isWindowAttached && windowHost != null) {
-                windowManager?.removeView(windowHost)
-            }
-        } catch (_: Exception) {}
+        removeAnyExistingOverlay()
         isWindowAttached = false
     }
 
