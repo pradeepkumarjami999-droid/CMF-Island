@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -20,22 +21,10 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val permsToRequest = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            permsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            permsToRequest.add(Manifest.permission.ANSWER_PHONE_CALLS)
-        }
-        if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
-            permsToRequest.add(Manifest.permission.READ_PHONE_STATE)
-        }
-        if (permsToRequest.isNotEmpty()) {
-            requestPermissions(permsToRequest.toTypedArray(), 101)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+            }
         }
 
         val scroll = ScrollView(this)
@@ -49,7 +38,33 @@ class MainActivity : Activity() {
             text = "System Capsule Settings"
             textSize = 22f
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 50)
+            setPadding(0, 0, 0, 40)
+        }
+
+        val noteInput = EditText(this).apply {
+            hint = "Quick Note / Reminder రాయండి..."
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, 16) }
+        }
+
+        val btnPinNote = Button(this).apply {
+            text = "📌 ఐలాండ్‌లో Note పిన్ చేయండి"
+            setOnClickListener {
+                val noteText = noteInput.text.toString().trim()
+                if (noteText.isNotEmpty()) {
+                    val intent = Intent("com.cmf.dynamicisland.PIN_NOTE").apply {
+                        setPackage(packageName)
+                        putExtra("note", noteText)
+                    }
+                    sendBroadcast(intent)
+                    noteInput.setText("")
+                    Toast.makeText(this@MainActivity, "Note ఐలాండ్‌లో పిన్ అయింది!", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this@MainActivity, "ముందుగా ఏదైనా టెక్స్ట్ రాయండి", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
 
         val btnOverlay = Button(this).apply {
@@ -75,36 +90,21 @@ class MainActivity : Activity() {
         }
 
         val btnNotification = Button(this).apply {
-            text = "3. Media & Call Access ఇవ్వండి"
+            text = "3. Media & Notification Access ఇవ్వండి"
             setOnClickListener {
                 startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
             }
         }
 
-        val btnCallPerm = Button(this).apply {
-            text = "4. Call Answer/Decline Permission ఇవ్వండి"
-            setOnClickListener {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    requestPermissions(
-                        arrayOf(
-                            Manifest.permission.ANSWER_PHONE_CALLS,
-                            Manifest.permission.READ_PHONE_STATE
-                        ),
-                        102
-                    )
-                }
-            }
-        }
-
         val btnUsage = Button(this).apply {
-            text = "5. App Usage Access ఇవ్వండి"
+            text = "4. App Usage Access ఇవ్వండి"
             setOnClickListener {
                 startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
             }
         }
 
         val btnBattery = Button(this).apply {
-            text = "6. Battery Optimization ఆఫ్ చేయండి"
+            text = "5. Battery Optimization ఆఫ్ చేయండి (Unrestricted)"
             setOnClickListener {
                 try {
                     val intent = Intent(
@@ -119,7 +119,7 @@ class MainActivity : Activity() {
         }
 
         val btnStart = Button(this).apply {
-            text = "7. Dynamic Island ఆన్ చేయండి"
+            text = "6. Dynamic Island ఆన్ చేయండి"
             setOnClickListener {
                 if (Settings.canDrawOverlays(this@MainActivity) || IslandAccessibilityService.instance != null) {
                     val intent = Intent(this@MainActivity, IslandOverlayService::class.java)
@@ -136,7 +136,7 @@ class MainActivity : Activity() {
         }
 
         val btnStop = Button(this).apply {
-            text = "8. పూర్తిగా ఆపండి"
+            text = "7. పూర్తిగా ఆపండి"
             setOnClickListener {
                 stopService(Intent(this@MainActivity, IslandOverlayService::class.java))
                 Toast.makeText(this@MainActivity, "System Capsule ఆగిపోయింది!", Toast.LENGTH_SHORT).show()
@@ -144,10 +144,11 @@ class MainActivity : Activity() {
         }
 
         layout.addView(title)
+        layout.addView(noteInput)
+        layout.addView(btnPinNote)
         layout.addView(btnOverlay)
         layout.addView(btnAccessibility)
         layout.addView(btnNotification)
-        layout.addView(btnCallPerm)
         layout.addView(btnUsage)
         layout.addView(btnBattery)
         layout.addView(btnStart)
