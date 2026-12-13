@@ -58,6 +58,11 @@ import kotlin.math.abs
 
 class IslandOverlayService : Service() {
 
+    companion object {
+        @Volatile
+        var isRunning = false
+    }
+
     data class IslandItem(
         val id: String,
         val type: String,
@@ -92,6 +97,7 @@ class IslandOverlayService : Service() {
     private var activeIndex = 0
     private var dismissedSongTitle: String? = null
     private var lastCheckedFg = ""
+    private var lastPlayingTimestamp: Long = 0L
 
     private val items = mutableListOf<IslandItem>()
     private var activeController: MediaController? = null
@@ -139,7 +145,9 @@ class IslandOverlayService : Service() {
 
     private val mediaCallback = object : MediaController.Callback() {
         override fun onPlaybackStateChanged(state: PlaybackState?) {
-            if (state?.state != PlaybackState.STATE_PLAYING) {
+            if (state?.state == PlaybackState.STATE_PLAYING || state?.state == PlaybackState.STATE_BUFFERING) {
+                lastPlayingTimestamp = System.currentTimeMillis()
+            } else if (state?.state != PlaybackState.STATE_PAUSED) {
                 dismissedSongTitle = null
             }
             syncSystemItems()
@@ -264,8 +272,14 @@ class IslandOverlayService : Service() {
         }
 
         val state = activeController?.playbackState?.state
-        val isPlaying = state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
-        if (isPlaying) {
+        val now = System.currentTimeMillis()
+        if (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING) {
+            lastPlayingTimestamp = now
+        }
+        val isTransitioning = (state == PlaybackState.STATE_PAUSED || state == PlaybackState.STATE_STOPPED || state == null) &&
+            (now - lastPlayingTimestamp in 1..6_000L)
+
+        if (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING || isTransitioning) {
             val meta = activeController?.metadata
             val songTitle = meta?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "Music"
             if (songTitle != dismissedSongTitle) {
@@ -297,6 +311,7 @@ class IslandOverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         startForegroundNotification()
 
         IslandAccessibilityService.onScreenTouchedOutside = {
@@ -331,7 +346,7 @@ class IslandOverlayService : Service() {
             visibility = View.GONE
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(24), 0, dp(24), dp(12)) // Extra room for smooth horizontal swipe animation
+            setPadding(dp(24), 0, dp(24), dp(12))
         }
         windowHost = host
 
@@ -405,7 +420,6 @@ class IslandOverlayService : Service() {
             maxLines = 1
         }
 
-        // Animated Audio Waveform Bars for Music
         waveformContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -446,6 +460,7 @@ class IslandOverlayService : Service() {
         host.addView(rootContainer)
 
         var downRawX = 0f
+        var downRawY = 0f
         var isSwiping = false
         var isLongPressTriggered = false
 
@@ -472,17 +487,19 @@ class IslandOverlayService : Service() {
                 MotionEvent.ACTION_DOWN -> {
                     v.animate().cancel()
                     downRawX = event.rawX
+                    downRawY = event.rawY
                     isSwiping = false
                     isLongPressTriggered = false
                     v.pivotX = v.width / 2f
                     v.pivotY = v.height / 2f
                     v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(80).start()
-                    handler.postDelayed(longPressRunnable, 320L) // iPhone-style Touch & Hold to expand
+                    handler.postDelayed(longPressRunnable, 340L)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val deltaX = event.rawX - downRawX
-                    if (abs(deltaX) > touchSlop) {
+                    val deltaY = event.rawY - downRawY
+                    if (abs(deltaX) > touchSlop * 2 && abs(deltaX) > abs(deltaY) * 1.4f) {
                         handler.removeCallbacks(longPressRunnable)
                         if (!isSwiping) {
                             v.animate().cancel()
@@ -492,7 +509,7 @@ class IslandOverlayService : Service() {
                             isSwiping = true
                         }
                         v.translationX = deltaX
-                        v.alpha = (1f - (abs(deltaX) / dp(220).toFloat())).coerceIn(0.25f, 1f)
+                        v.alpha = (1f - (abs(deltaX) / dp(240).toFloat())).coerceIn(0.3f, 1f)
                     }
                     true
                 }
@@ -508,7 +525,7 @@ class IslandOverlayService : Service() {
                         return@setOnTouchListener true
                     }
 
-                    if (isSwiping && abs(deltaX) > dp(36)) {
+                    if (isSwiping && abs(deltaX) > dp(65)) {
                         val dir = if (deltaX > 0) 1f else -1f
                         if (visibleList.size > 1) {
                             v.animate()
@@ -568,11 +585,11 @@ class IslandOverlayService : Service() {
                             .setInterpolator(OvershootInterpolator(1.2f))
                             .start()
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
-                        // Single Tap: Open App directly when compact, or collapse when expanded
                         v.scaleX = 1f
                         v.scaleY = 1f
                         v.translationX = 0f
                         v.alpha = 1f
+                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         if (isExpanded) {
                             isExpanded = false
                             renderIsland(animateBounds = true)
@@ -666,7 +683,6 @@ class IslandOverlayService : Service() {
             baseFlags
         }
 
-        // WRAP_CONTENT keeps status bar touches outside the capsule completely unblocked!
         windowParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -751,24 +767,46 @@ class IslandOverlayService : Service() {
     }
 
     private fun openItemApp(item: IslandItem) {
-        isExpanded = false
-        renderIsland(animateBounds = false)
         if (item.id == "TORCH") {
+            isExpanded = false
+            renderIsland(animateBounds = false)
             try { rearCameraId?.let { cameraManager.setTorchMode(it, false) } } catch (_: Exception) {}
             return
         }
+
+        if (item.type == "MUSIC") {
+            try {
+                val sessionIntent = activeController?.sessionActivity
+                if (sessionIntent != null) {
+                    sessionIntent.send()
+                    isExpanded = false
+                    return
+                }
+            } catch (_: Exception) {}
+        }
+
         val pkgToOpen = when (item.type) {
             "WHATSAPP" -> "com.whatsapp"
             "TELEGRAM" -> "org.telegram.messenger"
             "INSTAGRAM" -> "com.instagram.android"
             "NAVIGATION" -> "com.google.android.apps.maps"
-            else -> item.sourcePkg
+            else -> item.sourcePkg.ifEmpty { activeController?.packageName ?: "" }
         }
+
         if (pkgToOpen.isNotEmpty()) {
             val launch = packageManager.getLaunchIntentForPackage(pkgToOpen)
+                ?: packageManager.getLaunchIntentForPackage("com.google.android.apps.youtube.music")
             if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(launch)
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                try {
+                    val accCtx = IslandAccessibilityService.instance
+                    if (accCtx != null) {
+                        accCtx.startActivity(launch)
+                    } else {
+                        startActivity(launch)
+                    }
+                    isExpanded = false
+                } catch (_: Exception) {}
             }
         }
     }
@@ -923,7 +961,6 @@ class IslandOverlayService : Service() {
                 topLine.addView(closeBtn)
                 row.addView(topLine)
 
-                // Live Progress Bar for Delivery / Ride / Timer
                 if (item.progress in 0..100) {
                     val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
                         max = 100
@@ -935,7 +972,6 @@ class IslandOverlayService : Service() {
                     row.addView(progressBar)
                 }
 
-                // Flashlight Brightness Slider (Android 13+)
                 if (item.type == "TORCH" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && maxTorchStrength > 1) {
                     val seekBar = SeekBar(this).apply {
                         max = maxTorchStrength - 1
@@ -1107,6 +1143,8 @@ class IslandOverlayService : Service() {
             val sessionManager = getSystemService(MEDIA_SESSION_SERVICE) as MediaSessionManager
             val componentName = ComponentName(this, NotificationListener::class.java)
             val list = sessionManager.getActiveSessions(componentName)
+            if (list.isEmpty()) return
+
             val playing = list.firstOrNull {
                 val st = it.playbackState?.state
                 st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING
@@ -1161,6 +1199,7 @@ class IslandOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         super.onDestroy()
         stopWaveformAnimation()
         handler.removeCallbacksAndMessages(null)
