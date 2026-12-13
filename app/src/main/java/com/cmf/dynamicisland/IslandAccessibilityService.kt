@@ -28,13 +28,16 @@ class IslandAccessibilityService : AccessibilityService() {
         }
     }
 
-    override fun onServiceConnected() {
-        super.onServiceConnected()
-        instance = this
-        resolveForegroundPackage()
+    private var lastServiceRestartAttempt = 0L
+
+    private fun ensureOverlayServiceRunning() {
+        if (IslandOverlayService.isRunning) return
+        val now = System.currentTimeMillis()
+        if (now - lastServiceRestartAttempt < 3000L) return
+        lastServiceRestartAttempt = now
+
         val serviceIntent = Intent(this, IslandOverlayService::class.java)
         try {
-            stopService(serviceIntent)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(serviceIntent)
             } else {
@@ -43,8 +46,17 @@ class IslandAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {}
     }
 
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        resolveForegroundPackage()
+        ensureOverlayServiceRunning()
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+
+        ensureOverlayServiceRunning()
 
         val prevPkg = currentForegroundPackage
         val eventPkg = event.packageName?.toString()
