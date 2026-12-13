@@ -7,24 +7,69 @@ import android.service.notification.StatusBarNotification
 
 class NotificationListener : NotificationListenerService() {
 
+    private fun resolveEventType(pkg: String, title: String, text: String, isOngoing: Boolean): String? {
+        val lowerPkg = pkg.lowercase()
+        val combinedText = "$title $text".lowercase()
+
+        return when {
+            lowerPkg == "com.google.android.apps.maps" -> {
+                if (isOngoing) "NAVIGATION" else null
+            }
+            lowerPkg.contains("swiggy") ||
+            lowerPkg.contains("zomato") ||
+            lowerPkg.contains("ubercab") ||
+            lowerPkg.contains("olacabs") ||
+            lowerPkg.contains("rapido") ||
+            lowerPkg.contains("grofers") || // Blinkit
+            lowerPkg.contains("zepto") -> {
+                if (isOngoing) "DELIVERY" else null
+            }
+            lowerPkg == "com.android.systemui" &&
+                (combinedText.contains("screen record") || combinedText.contains("recording screen")) -> {
+                "RECORDING"
+            }
+            lowerPkg.contains("whatsapp") -> "WHATSAPP"
+            lowerPkg.contains("telegram") -> "TELEGRAM"
+            lowerPkg.contains("instagram") -> "INSTAGRAM"
+            lowerPkg.contains("messaging") || lowerPkg.contains("mms") || lowerPkg.contains("sms") -> "SMS"
+            lowerPkg.contains("dialer") || lowerPkg.contains("telecom") || lowerPkg.contains("incallui") -> "CALL"
+            lowerPkg.contains("deskclock") || lowerPkg.contains("clock") -> {
+                if (isOngoing) "TIMER" else null
+            }
+            else -> null
+        }
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val pkg = sbn?.packageName ?: return
         if (pkg == packageName) return
 
-        val extras = sbn.notification?.extras ?: return
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: return
-        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+        val notification = sbn.notification ?: return
+        val extras = notification.extras ?: return
 
+        val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
+        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim() ?: ""
+        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim() ?: ""
+        val shortText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+
+        val title = rawTitle.ifEmpty { subText }
         if (title.isEmpty()) return
 
-        val type = when {
-            pkg.contains("whatsapp") -> "WHATSAPP"
-            pkg.contains("telegram") -> "TELEGRAM"
-            pkg.contains("instagram") -> "INSTAGRAM"
-            pkg.contains("messaging") || pkg.contains("mms") || pkg.contains("sms") -> "SMS"
-            pkg.contains("dialer") || pkg.contains("telecom") || pkg.contains("incallui") -> "CALL"
-            pkg.contains("deskclock") || pkg.contains("clock") -> "TIMER"
-            else -> return
+        val text = when {
+            bigText.isNotEmpty() -> bigText
+            shortText.isNotEmpty() -> shortText
+            else -> subText
+        }
+
+        val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        val type = resolveEventType(pkg, title, text, isOngoing) ?: return
+
+        val progress = extras.getInt(Notification.EXTRA_PROGRESS, -1)
+        val progressMax = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 100)
+        val normalizedProgress = if (progress >= 0 && progressMax > 0) {
+            ((progress * 100f) / progressMax).toInt().coerceIn(0, 100)
+        } else {
+            -1
         }
 
         val intent = Intent("com.cmf.dynamicisland.LIVE_EVENT").apply {
@@ -33,6 +78,7 @@ class NotificationListener : NotificationListenerService() {
             putExtra("title", title)
             putExtra("text", text)
             putExtra("pkg", pkg)
+            putExtra("progress", normalizedProgress)
         }
         sendBroadcast(intent)
     }
@@ -41,15 +87,11 @@ class NotificationListener : NotificationListenerService() {
         val pkg = sbn?.packageName ?: return
         if (pkg == packageName) return
 
-        val type = when {
-            pkg.contains("dialer") || pkg.contains("telecom") || pkg.contains("incallui") -> "CALL"
-            pkg.contains("whatsapp") -> "WHATSAPP"
-            pkg.contains("telegram") -> "TELEGRAM"
-            pkg.contains("instagram") -> "INSTAGRAM"
-            pkg.contains("messaging") || pkg.contains("mms") || pkg.contains("sms") -> "SMS"
-            pkg.contains("deskclock") || pkg.contains("clock") -> "TIMER"
-            else -> return
-        }
+        val extras = sbn.notification?.extras
+        val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
+        val text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+
+        val type = resolveEventType(pkg, title, text, isOngoing = true) ?: return
 
         val intent = Intent("com.cmf.dynamicisland.REMOVE_EVENT").apply {
             setPackage(packageName)
