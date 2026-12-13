@@ -20,6 +20,11 @@ class NotificationListener : NotificationListenerService() {
         return null
     }
 
+    private fun isClockPackage(pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return lower.contains("deskclock") || lower.contains("clock")
+    }
+
     private fun resolveEventType(
         pkg: String,
         title: String,
@@ -52,7 +57,7 @@ class NotificationListener : NotificationListenerService() {
             lowerPkg.contains("telegram") -> "TELEGRAM"
             lowerPkg.contains("instagram") -> "INSTAGRAM"
             lowerPkg.contains("messaging") || lowerPkg.contains("mms") || lowerPkg.contains("sms") -> "SMS"
-            lowerPkg.contains("deskclock") || lowerPkg.contains("clock") -> {
+            isClockPackage(lowerPkg) -> {
                 if (isOngoing || hasChronometer || hasTimerActions ||
                     combinedText.contains("timer") || combinedText.contains("stopwatch")
                 ) {
@@ -77,6 +82,11 @@ class NotificationListener : NotificationListenerService() {
                 }
             } catch (_: Exception) {}
         }
+        try {
+            activeNotifications?.forEach { sbn ->
+                onNotificationPosted(sbn)
+            }
+        } catch (_: Exception) {}
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -93,13 +103,17 @@ class NotificationListener : NotificationListenerService() {
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim() ?: ""
         val shortText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
 
-        val title = rawTitle.ifEmpty { subText }.ifEmpty { shortText }
+        val isClock = isClockPackage(pkg)
+        val title = rawTitle.ifEmpty { subText }.ifEmpty { shortText }.ifEmpty {
+            if (isClock) "Timer" else ""
+        }
         if (title.isEmpty()) return
 
         val text = when {
             bigText.isNotEmpty() -> bigText
             shortText.isNotEmpty() && shortText != title -> shortText
-            else -> subText
+            subText.isNotEmpty() && subText != title -> subText
+            else -> ""
         }
 
         val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0 ||
@@ -128,12 +142,10 @@ class NotificationListener : NotificationListenerService() {
             -1
         }
 
-        val displayTitle = if (type == "OTP") {
-            "OTP: $otpCode"
-        } else if (type == "TIMER") {
-            text.ifEmpty { "Timer" }
-        } else {
-            title
+        val displayTitle = when (type) {
+            "OTP" -> "OTP: $otpCode"
+            "TIMER" -> text.ifEmpty { title }
+            else -> title
         }
 
         val intent = Intent("com.cmf.dynamicisland.LIVE_EVENT").apply {
