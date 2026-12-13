@@ -246,9 +246,10 @@ class IslandOverlayService : Service() {
                     val otpCode = intent.getStringExtra("otpCode") ?: ""
                     val isCountDown = intent.getBooleanExtra("chronometerCountDown", false)
                     val whenTime = intent.getLongExtra("whenTime", 0L)
+                    val now = System.currentTimeMillis()
 
-                    val timerBase = if (type == "TIMER" && whenTime > 0L) {
-                        SystemClock.elapsedRealtime() + (whenTime - System.currentTimeMillis())
+                    val timerBase = if (type == "TIMER" && whenTime > now) {
+                        SystemClock.elapsedRealtime() + (whenTime - now)
                     } else 0L
 
                     val pkg = intent.getStringExtra("pkg") ?: when (type) {
@@ -264,9 +265,9 @@ class IslandOverlayService : Service() {
                         "NAVIGATION", "DELIVERY", "TIMER", "RECORDING"
                     )
                     val expiry = when {
-                        type == "OTP" -> System.currentTimeMillis() + 25_000L
+                        type == "OTP" -> now + 25_000L
                         type in persistentTypes -> 0L
-                        else -> System.currentTimeMillis() + 5000L
+                        else -> now + 5000L
                     }
                     upsertItem(
                         IslandItem(
@@ -799,7 +800,6 @@ class IslandOverlayService : Service() {
     }
 
     private fun getVisibleItems(): List<IslandItem> {
-        // Landscape (అడ్డంగా వీడియో/గేమ్ చూస్తున్నప్పుడు) ఐలాండ్ ఆటో-హైడ్
         if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
             return emptyList()
         }
@@ -991,7 +991,6 @@ class IslandOverlayService : Service() {
         if (activeIndex >= visibleList.size) activeIndex = 0
         val current = visibleList[activeIndex]
 
-        // Adaptive Aura Glow (పాట ఆల్బమ్ ఆర్ట్ రంగు లేదా ఈవెంట్ రంగు బట్టి బోర్డర్ గ్లో)
         if (current.type == "MUSIC" && current.art != null) {
             val dom = extractDominantColor(current.art)
             if (dom != null) {
@@ -1251,8 +1250,8 @@ class IslandOverlayService : Service() {
                     "+${visibleList.size - 1}"
                 } else if (current.id == "BAT") {
                     current.subtitle
-                } else if (current.type == "TIMER" && current.timerBaseElapsed > 0L) {
-                    val rem = abs(current.timerBaseElapsed - SystemClock.elapsedRealtime())
+                } else if (current.type == "TIMER" && current.timerBaseElapsed > SystemClock.elapsedRealtime()) {
+                    val rem = current.timerBaseElapsed - SystemClock.elapsedRealtime()
                     formatTimeMs(rem)
                 } else {
                     when (current.type) {
@@ -1261,7 +1260,7 @@ class IslandOverlayService : Service() {
                         "INSTAGRAM" -> "IG"
                         "TORCH" -> "OFF"
                         "NAVIGATION" -> "NAV"
-                        "TIMER" -> "TIME"
+                        "TIMER" -> current.subtitle.ifEmpty { "TIME" }
                         "RECORDING" -> "REC"
                         "OTP" -> "COPY"
                         "NOTE" -> "NOTE"
