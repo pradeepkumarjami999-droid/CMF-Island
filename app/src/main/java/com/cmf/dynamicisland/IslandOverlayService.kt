@@ -9,6 +9,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.app.usage.UsageStatsManager
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
@@ -215,11 +216,12 @@ class IslandOverlayService : Service() {
                     }
                 }
                 "com.cmf.dynamicisland.FOREGROUND_CHANGED" -> {
-                    val fg = IslandAccessibilityService.currentForegroundPackage.lowercase()
+                    val fg = getForegroundAppFallback().lowercase()
+                    val nonAutoDismissTypes = setOf("MUSIC", "NAVIGATION", "DELIVERY", "TIMER", "RECORDING")
                     if (fg.isNotEmpty()) {
                         items.removeAll {
                             it.sourcePkg.isNotEmpty() &&
-                            it.type != "MUSIC" &&
+                            it.type !in nonAutoDismissTypes &&
                             fg.contains(it.sourcePkg.lowercase())
                         }
                     }
@@ -678,19 +680,36 @@ class IslandOverlayService : Service() {
         }
     }
 
+    private fun getForegroundAppFallback(): String {
+        val fg = IslandAccessibilityService.resolveForegroundPackage()
+        if (fg.isNotEmpty()) return fg
+        return try {
+            val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val now = System.currentTimeMillis()
+            val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 10_000, now)
+            stats?.maxByOrNull { it.lastTimeUsed }?.packageName ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     private fun getVisibleItems(): List<IslandItem> {
-        val fg = IslandAccessibilityService.resolveForegroundPackage().lowercase()
+        val fg = getForegroundAppFallback().lowercase()
         if (fg.isEmpty()) return items
 
         return items.filter { item ->
             when (item.type) {
                 "MUSIC" -> {
+                    val activeMediaPkg = activeController?.packageName?.lowercase() ?: ""
                     val isMusicAppOpen = fg.contains("youtube.music") ||
+                        fg.contains("revanced") ||
+                        fg.contains("rvx") ||
                         fg.contains("spotify") ||
                         fg.contains("jiosaavn") ||
                         fg.contains("wynk") ||
                         fg.contains("gaana") ||
                         fg.contains("amazon.mp3") ||
+                        (activeMediaPkg.isNotEmpty() && (fg.contains(activeMediaPkg) || activeMediaPkg.contains(fg))) ||
                         (item.sourcePkg.isNotEmpty() && fg.contains(item.sourcePkg.lowercase()))
                     !isMusicAppOpen
                 }
