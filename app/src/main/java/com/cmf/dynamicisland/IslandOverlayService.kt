@@ -1,6 +1,5 @@
 package com.cmf.dynamicisland
 
-import android.Manifest
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
@@ -16,11 +15,13 @@ import android.app.usage.UsageStatsManager
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -37,8 +38,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
-import android.telecom.TelecomManager
 import android.text.TextUtils
 import android.transition.ChangeBounds
 import android.transition.Fade
@@ -59,6 +60,7 @@ import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.Space
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.abs
 
 class IslandOverlayService : Service() {
@@ -92,7 +94,10 @@ class IslandOverlayService : Service() {
         val sourcePkg: String,
         val art: Bitmap? = null,
         val expiresAt: Long = 0L,
-        val progress: Int = -1
+        val progress: Int = -1,
+        val extraData: String = "",
+        val timerBaseElapsed: Long = 0L,
+        val isCountDown: Boolean = false
     )
 
     private var windowManager: WindowManager? = null
@@ -108,10 +113,6 @@ class IslandOverlayService : Service() {
     private lateinit var leftBadgeText: TextView
     private lateinit var rightBadgeText: TextView
     private lateinit var waveformContainer: LinearLayout
-    private lateinit var callControlsContainer: LinearLayout
-    private lateinit var btnCompactDecline: TextView
-    private lateinit var btnCompactAnswer: TextView
-
     private val waveBars = mutableListOf<View>()
     private var waveAnimator: ValueAnimator? = null
 
@@ -123,6 +124,8 @@ class IslandOverlayService : Service() {
     private var dismissedSongTitle: String? = null
     private var lastCheckedFg = ""
     private var lastPlayingTimestamp: Long = 0L
+    private var currentGlowColor: Int = Color.argb(115, 255, 255, 255)
+    private var currentWaveColor: Int = Color.parseColor("#4ADE80")
 
     private val items = mutableListOf<IslandItem>()
     private var activeController: MediaController? = null
@@ -231,25 +234,54 @@ class IslandOverlayService : Service() {
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
+                "com.cmf.dynamicisland.PIN_NOTE" -> {
+                    val note = intent.getStringExtra("note") ?: return
+                    upsertItem(IslandItem("NOTE_PIN", "NOTE", note, "Pinned Note (Swipe to dismiss)", ""))
+                }
                 "com.cmf.dynamicisland.LIVE_EVENT" -> {
                     val type = intent.getStringExtra("type") ?: return
                     val title = intent.getStringExtra("title") ?: return
                     val text = intent.getStringExtra("text") ?: ""
                     val progress = intent.getIntExtra("progress", -1)
+                    val otpCode = intent.getStringExtra("otpCode") ?: ""
+                    val isCountDown = intent.getBooleanExtra("chronometerCountDown", false)
+                    val whenTime = intent.getLongExtra("whenTime", 0L)
+
+                    val timerBase = if (type == "TIMER" && whenTime > 0L) {
+                        SystemClock.elapsedRealtime() + (whenTime - System.currentTimeMillis())
+                    } else 0L
+
                     val pkg = intent.getStringExtra("pkg") ?: when (type) {
                         "WHATSAPP" -> "com.whatsapp"
                         "TELEGRAM" -> "org.telegram"
                         "INSTAGRAM" -> "com.instagram"
                         "NAVIGATION" -> "com.google.android.apps.maps"
-                        "SMS" -> "messaging"
+                        "SMS", "OTP" -> "messaging"
                         else -> ""
                     }
                     val persistentTypes = setOf(
-                        "WHATSAPP", "TELEGRAM", "INSTAGRAM", "SMS", "CALL",
+                        "WHATSAPP", "TELEGRAM", "INSTAGRAM", "SMS",
                         "NAVIGATION", "DELIVERY", "TIMER", "RECORDING"
                     )
-                    val expiry = if (type in persistentTypes) 0L else System.currentTimeMillis() + 5000L
-                    upsertItem(IslandItem("MSG_$type", type, title, text, pkg, expiresAt = expiry, progress = progress))
+                    val expiry = when {
+                        type == "OTP" -> System.currentTimeMillis() + 25_000L
+                        type in persistentTypes -> 0L
+                        else -> System.currentTimeMillis() + 5000L
+                    }
+                    upsertItem(
+                        IslandItem(
+                            id = "MSG_$type",
+                            type = type,
+                            title = title,
+                            subtitle = text,
+                            sourcePkg = pkg,
+                            expiresAt = expiry,
+                            progress = progress,
+                            extraData = otpCode,
+                            timerBaseElapsed = timerBase,
+                            isCountDown = isCountDown
+                        )
+                    )
                 }
                 "com.cmf.dynamicisland.REMOVE_EVENT" -> {
                     val type = intent.getStringExtra("type") ?: return
@@ -261,7 +293,7 @@ class IslandOverlayService : Service() {
                 }
                 "com.cmf.dynamicisland.FOREGROUND_CHANGED" -> {
                     val fg = getForegroundAppFallback().lowercase()
-                    val nonAutoDismissTypes = setOf("MUSIC", "NAVIGATION", "DELIVERY", "TIMER", "RECORDING", "CALL")
+                    val nonAutoDismissTypes = setOf("MUSIC", "NAVIGATION", "DELIVERY", "TIMER", "RECORDING", "NOTE", "OTP")
                     if (fg.isNotEmpty()) {
                         items.removeAll {
                             it.sourcePkg.isNotEmpty() &&
@@ -279,6 +311,46 @@ class IslandOverlayService : Service() {
                 }
             }
         }
+    }
+
+    private fun extractDominantColor(bitmap: Bitmap?): Int? {
+        if (bitmap == null || bitmap.width <= 0 || bitmap.height <= 0) return null
+        return try {
+            val scaled = Bitmap.createScaledBitmap(bitmap, 12, 12, true)
+            var rSum = 0L
+            var gSum = 0L
+            var bSum = 0L
+            var count = 0
+            for (x in 2 until 10) {
+                for (y in 2 until 10) {
+                    val px = scaled.getPixel(x, y)
+                    val r = Color.red(px)
+                    val g = Color.green(px)
+                    val b = Color.blue(px)
+                    if (r + g + b in 90..680) {
+                        rSum += r
+                        gSum += g
+                        bSum += b
+                        count++
+                    }
+                }
+            }
+            if (count > 0) {
+                val r = (rSum / count).toInt().coerceIn(80, 255)
+                val g = (gSum / count).toInt().coerceIn(80, 255)
+                val b = (bSum / count).toInt().coerceIn(80, 255)
+                Color.rgb(r, g, b)
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun formatTimeMs(ms: Long): String {
+        val totalSec = (ms.coerceAtLeast(0L)) / 1000L
+        val min = totalSec / 60L
+        val sec = totalSec % 60L
+        return String.format("%02d:%02d", min, sec)
     }
 
     private fun upsertItem(newItem: IslandItem) {
@@ -325,7 +397,7 @@ class IslandOverlayService : Service() {
         }
     }
 
-    private fun applyGlassStyle() {
+    private fun applyGlassStyle(overrideBorderColor: Int? = null) {
         val density = resources.displayMetrics.density
         val prefs = getSharedPreferences("island_prefs", Context.MODE_PRIVATE)
         val alpha = prefs.getInt("bg_alpha", 175).coerceIn(75, 245)
@@ -336,98 +408,11 @@ class IslandOverlayService : Service() {
 
         pillBackground.orientation = GradientDrawable.Orientation.TOP_BOTTOM
         pillBackground.colors = intArrayOf(topSheen, midGlass, bottomDepth)
+        val strokeColor = overrideBorderColor ?: Color.argb(115, 255, 255, 255)
         pillBackground.setStroke(
-            (1.2f * density).toInt().coerceAtLeast(1),
-            Color.argb(115, 255, 255, 255)
+            (1.3f * density).toInt().coerceAtLeast(1),
+            strokeColor
         )
-    }
-
-    private fun createCircleCallButton(symbol: String, bgColor: String, sizePx: Int): TextView {
-        return TextView(this).apply {
-            text = symbol
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
-                setMargins((4 * resources.displayMetrics.density).toInt(), 0, 0, 0)
-            }
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor(bgColor))
-            }
-            isClickable = true
-        }
-    }
-
-    private fun answerActiveCall() {
-        val optionsBundle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ActivityOptions.makeBasic()
-                .setPendingIntentBackgroundActivityStartMode(
-                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-                )
-                .toBundle()
-        } else {
-            null
-        }
-
-        try {
-            val ansPi = NotificationListener.latestCallAnswerIntent
-            if (ansPi != null) {
-                sendPendingIntentWithBypass(ansPi, optionsBundle)
-                NotificationListener.isIncomingCall = false
-                renderIsland(animateBounds = true)
-                return
-            }
-        } catch (_: Exception) {}
-
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
-            ) {
-                val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
-                @Suppress("DEPRECATION")
-                tm.acceptRingingCall()
-                NotificationListener.isIncomingCall = false
-                renderIsland(animateBounds = true)
-            }
-        } catch (_: Exception) {}
-    }
-
-    private fun declineOrEndActiveCall() {
-        val optionsBundle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ActivityOptions.makeBasic()
-                .setPendingIntentBackgroundActivityStartMode(
-                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-                )
-                .toBundle()
-        } else {
-            null
-        }
-
-        try {
-            val decPi = NotificationListener.latestCallDeclineIntent
-            if (decPi != null) {
-                sendPendingIntentWithBypass(decPi, optionsBundle)
-                items.removeAll { it.type == "CALL" }
-                NotificationListener.isIncomingCall = false
-                renderIsland(animateBounds = true)
-                return
-            }
-        } catch (_: Exception) {}
-
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
-            ) {
-                val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
-                @Suppress("DEPRECATION")
-                tm.endCall()
-                items.removeAll { it.type == "CALL" }
-                NotificationListener.isIncomingCall = false
-                renderIsland(animateBounds = true)
-            }
-        } catch (_: Exception) {}
     }
 
     override fun onCreate() {
@@ -492,7 +477,7 @@ class IslandOverlayService : Service() {
             )
         }
 
-        val sideWidth = dp(86)
+        val sideWidth = dp(84)
         val cameraHoleWidth = dp(28)
 
         compactRow = LinearLayout(this).apply {
@@ -556,36 +541,15 @@ class IslandOverlayService : Service() {
                 }
                 background = GradientDrawable().apply {
                     cornerRadius = dp(2).toFloat()
-                    setColor(Color.parseColor("#4ADE80"))
+                    setColor(currentWaveColor)
                 }
             }
             waveBars.add(bar)
             waveformContainer.addView(bar)
         }
 
-        callControlsContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-        }
-        btnCompactDecline = createCircleCallButton("✕", "#EF4444", dp(26)).apply {
-            setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                declineOrEndActiveCall()
-            }
-        }
-        btnCompactAnswer = createCircleCallButton("✓", "#22C55E", dp(26)).apply {
-            setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                answerActiveCall()
-            }
-        }
-        callControlsContainer.addView(btnCompactDecline)
-        callControlsContainer.addView(btnCompactAnswer)
-
         rightBox.addView(rightBadgeText)
         rightBox.addView(waveformContainer)
-        rightBox.addView(callControlsContainer)
 
         compactRow.addView(leftBox)
         compactRow.addView(cameraGap)
@@ -725,6 +689,7 @@ class IslandOverlayService : Service() {
                 addAction("com.cmf.dynamicisland.REMOVE_EVENT")
                 addAction("com.cmf.dynamicisland.FOREGROUND_CHANGED")
                 addAction("com.cmf.dynamicisland.UPDATE_STYLE")
+                addAction("com.cmf.dynamicisland.PIN_NOTE")
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(stateReceiver, stateFilter, RECEIVER_NOT_EXPORTED)
@@ -738,6 +703,9 @@ class IslandOverlayService : Service() {
     }
 
     private fun startWaveformAnimation() {
+        waveBars.forEach { bar ->
+            (bar.background as? GradientDrawable)?.setColor(currentWaveColor)
+        }
         if (waveAnimator?.isRunning == true) return
         waveAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 600L
@@ -831,12 +799,17 @@ class IslandOverlayService : Service() {
     }
 
     private fun getVisibleItems(): List<IslandItem> {
+        // Landscape (అడ్డంగా వీడియో/గేమ్ చూస్తున్నప్పుడు) ఐలాండ్ ఆటో-హైడ్
+        if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            return emptyList()
+        }
+
         val fg = getForegroundAppFallback().lowercase()
         if (fg.isEmpty()) return items
 
         return items.filter { item ->
             when (item.type) {
-                "CALL" -> true
+                "NOTE", "OTP" -> true
                 "MUSIC" -> {
                     val activeMediaPkg = activeController?.packageName?.lowercase() ?: ""
                     val isMusicAppOpen = fg.contains("youtube") ||
@@ -876,15 +849,27 @@ class IslandOverlayService : Service() {
         renderIsland(animateBounds = true)
     }
 
-    private fun sendPendingIntentWithBypass(pi: PendingIntent, optionsBundle: android.os.Bundle?) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && optionsBundle != null) {
-            pi.send(this, 0, null, null, null, null, optionsBundle)
-        } else {
-            pi.send()
+    private fun copyOtpToClipboard(item: IslandItem) {
+        if (item.extraData.isNotEmpty()) {
+            try {
+                val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cb.setPrimaryClip(ClipData.newPlainText("OTP", item.extraData))
+                Toast.makeText(this, "OTP ${item.extraData} కాపీ అయింది!", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {}
         }
+        removeItem(item)
     }
 
     private fun openItemApp(item: IslandItem) {
+        if (item.type == "OTP") {
+            copyOtpToClipboard(item)
+            return
+        }
+        if (item.type == "NOTE") {
+            isExpanded = !isExpanded
+            renderIsland(animateBounds = true)
+            return
+        }
         if (item.id == "TORCH") {
             isExpanded = false
             renderIsland(animateBounds = false)
@@ -902,30 +887,15 @@ class IslandOverlayService : Service() {
             null
         }
 
-        if (item.type == "CALL") {
-            try {
-                val callPi = NotificationListener.latestCallContentIntent
-                if (callPi != null) {
-                    sendPendingIntentWithBypass(callPi, optionsBundle)
-                    isExpanded = false
-                    return
-                }
-            } catch (_: Exception) {}
-
-            try {
-                val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
-                @Suppress("DEPRECATION")
-                tm.showInCallScreen(false)
-                isExpanded = false
-                return
-            } catch (_: Exception) {}
-        }
-
         if (item.type == "MUSIC") {
             try {
                 val sessionIntent = activeController?.sessionActivity
                 if (sessionIntent != null) {
-                    sendPendingIntentWithBypass(sessionIntent, optionsBundle)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && optionsBundle != null) {
+                        sessionIntent.send(this, 0, null, null, null, null, optionsBundle)
+                    } else {
+                        sessionIntent.send()
+                    }
                     isExpanded = false
                     return
                 }
@@ -959,7 +929,11 @@ class IslandOverlayService : Service() {
                     launch,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
-                sendPendingIntentWithBypass(pi, optionsBundle)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && optionsBundle != null) {
+                    pi.send(this, 0, null, null, null, null, optionsBundle)
+                } else {
+                    pi.send()
+                }
                 isExpanded = false
                 return
             } catch (_: Exception) {
@@ -1017,6 +991,22 @@ class IslandOverlayService : Service() {
         if (activeIndex >= visibleList.size) activeIndex = 0
         val current = visibleList[activeIndex]
 
+        // Adaptive Aura Glow (పాట ఆల్బమ్ ఆర్ట్ రంగు లేదా ఈవెంట్ రంగు బట్టి బోర్డర్ గ్లో)
+        if (current.type == "MUSIC" && current.art != null) {
+            val dom = extractDominantColor(current.art)
+            if (dom != null) {
+                currentWaveColor = dom
+                currentGlowColor = Color.argb(180, Color.red(dom), Color.green(dom), Color.blue(dom))
+            } else {
+                currentWaveColor = Color.parseColor("#4ADE80")
+                currentGlowColor = Color.argb(115, 255, 255, 255)
+            }
+        } else {
+            currentWaveColor = Color.parseColor("#4ADE80")
+            currentGlowColor = Color.argb(115, 255, 255, 255)
+        }
+        applyGlassStyle(currentGlowColor)
+
         if (animateBounds && isVisible) {
             applyAppleSpringTransition(isExpanded)
         }
@@ -1064,11 +1054,12 @@ class IslandOverlayService : Service() {
                         setImageResource(
                             when (item.type) {
                                 "MUSIC" -> android.R.drawable.ic_media_play
-                                "CALL" -> android.R.drawable.sym_action_call
                                 "TORCH" -> android.R.drawable.ic_menu_view
                                 "NAVIGATION" -> android.R.drawable.ic_dialog_map
                                 "TIMER" -> android.R.drawable.ic_lock_idle_alarm
                                 "RECORDING" -> android.R.drawable.presence_video_busy
+                                "OTP" -> android.R.drawable.ic_lock_lock
+                                "NOTE" -> android.R.drawable.ic_menu_edit
                                 else -> android.R.drawable.sym_action_chat
                             }
                         )
@@ -1086,10 +1077,10 @@ class IslandOverlayService : Service() {
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(
                         when (item.type) {
-                            "WHATSAPP", "DELIVERY", "CALL" -> Color.parseColor("#4ADE80")
+                            "WHATSAPP", "DELIVERY", "OTP" -> Color.parseColor("#4ADE80")
                             "TELEGRAM", "NAVIGATION" -> Color.parseColor("#38BDF8")
                             "INSTAGRAM" -> Color.parseColor("#F472B6")
-                            "TORCH", "TIMER" -> Color.parseColor("#FACC15")
+                            "TORCH", "TIMER", "NOTE" -> Color.parseColor("#FACC15")
                             "RECORDING" -> Color.parseColor("#EF4444")
                             else -> Color.WHITE
                         }
@@ -1109,32 +1100,20 @@ class IslandOverlayService : Service() {
                 textCol.addView(titleTv)
                 textCol.addView(subTv)
 
-                topLine.addView(iconView)
-                topLine.addView(textCol)
-
-                if (item.type == "CALL") {
-                    val decBtn = createCircleCallButton("✕", "#EF4444", dp(34)).apply {
-                        setOnClickListener { declineOrEndActiveCall() }
+                val closeBtn = TextView(this).apply {
+                    text = if (item.type == "OTP") "COPY" else "✕"
+                    textSize = if (item.type == "OTP") 13f else 16f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(if (item.type == "OTP") Color.parseColor("#4ADE80") else Color.parseColor("#D4D4D8"))
+                    setPadding(dp(12), dp(6), dp(6), dp(6))
+                    setOnClickListener {
+                        if (item.type == "OTP") copyOtpToClipboard(item) else removeItem(item)
                     }
-                    topLine.addView(decBtn)
-
-                    if (NotificationListener.isIncomingCall) {
-                        val ansBtn = createCircleCallButton("✓", "#22C55E", dp(34)).apply {
-                            setOnClickListener { answerActiveCall() }
-                        }
-                        topLine.addView(ansBtn)
-                    }
-                } else {
-                    val closeBtn = TextView(this).apply {
-                        text = "✕"
-                        textSize = 16f
-                        setTextColor(Color.parseColor("#D4D4D8"))
-                        setPadding(dp(12), dp(6), dp(6), dp(6))
-                        setOnClickListener { removeItem(item) }
-                    }
-                    topLine.addView(closeBtn)
                 }
 
+                topLine.addView(iconView)
+                topLine.addView(textCol)
+                topLine.addView(closeBtn)
                 row.addView(topLine)
 
                 if (item.progress in 0..100) {
@@ -1175,10 +1154,54 @@ class IslandOverlayService : Service() {
                 }
 
                 if (item.type == "MUSIC") {
+                    val durationMs = activeController?.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+                    val posMs = activeController?.playbackState?.position ?: 0L
+
+                    if (durationMs > 0L) {
+                        val timeRow = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            setPadding(0, dp(8), 0, 0)
+                        }
+                        val posTv = TextView(this).apply {
+                            text = formatTimeMs(posMs)
+                            textSize = 11f
+                            setTextColor(Color.parseColor("#A1A1AA"))
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                        val durTv = TextView(this).apply {
+                            text = formatTimeMs(durationMs)
+                            textSize = 11f
+                            setTextColor(Color.parseColor("#A1A1AA"))
+                            gravity = Gravity.END
+                        }
+                        timeRow.addView(posTv)
+                        timeRow.addView(durTv)
+                        row.addView(timeRow)
+
+                        val musicSeek = SeekBar(this).apply {
+                            max = (durationMs / 1000L).toInt().coerceAtLeast(1)
+                            progress = (posMs / 1000L).toInt().coerceIn(0, max)
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                                override fun onProgressChanged(sb: SeekBar?, value: Int, fromUser: Boolean) {
+                                    if (fromUser) {
+                                        activeController?.transportControls?.seekTo(value * 1000L)
+                                    }
+                                }
+                                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                                override fun onStopTrackingTouch(sb: SeekBar?) {}
+                            })
+                        }
+                        row.addView(musicSeek)
+                    }
+
                     val ctrls = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER
-                        setPadding(0, dp(6), 0, 0)
+                        setPadding(0, dp(4), 0, 0)
                     }
                     ctrls.addView(createControlBtn("⏮", dp(20)) { activeController?.transportControls?.skipToPrevious() })
                     ctrls.addView(createControlBtn("⏯", dp(20)) {
@@ -1203,11 +1226,12 @@ class IslandOverlayService : Service() {
                 leftIcon.setImageResource(
                     when (current.type) {
                         "MUSIC" -> android.R.drawable.ic_media_play
-                        "CALL" -> android.R.drawable.sym_action_call
                         "TORCH" -> android.R.drawable.ic_menu_view
                         "NAVIGATION" -> android.R.drawable.ic_dialog_map
                         "TIMER" -> android.R.drawable.ic_lock_idle_alarm
                         "RECORDING" -> android.R.drawable.presence_video_busy
+                        "OTP" -> android.R.drawable.ic_lock_lock
+                        "NOTE" -> android.R.drawable.ic_menu_edit
                         else -> android.R.drawable.sym_action_chat
                     }
                 )
@@ -1215,27 +1239,21 @@ class IslandOverlayService : Service() {
 
             leftBadgeText.text = current.title
 
-            if (current.type == "CALL") {
-                stopWaveformAnimation()
-                waveformContainer.visibility = View.GONE
-                rightBadgeText.visibility = View.GONE
-                callControlsContainer.visibility = View.VISIBLE
-                btnCompactDecline.visibility = View.VISIBLE
-                btnCompactAnswer.visibility = if (NotificationListener.isIncomingCall) View.VISIBLE else View.GONE
-            } else if (current.type == "MUSIC" && visibleList.size == 1) {
-                callControlsContainer.visibility = View.GONE
+            if (current.type == "MUSIC" && visibleList.size == 1) {
                 rightBadgeText.visibility = View.GONE
                 waveformContainer.visibility = View.VISIBLE
                 startWaveformAnimation()
             } else {
                 stopWaveformAnimation()
-                callControlsContainer.visibility = View.GONE
                 waveformContainer.visibility = View.GONE
                 rightBadgeText.visibility = View.VISIBLE
                 rightBadgeText.text = if (visibleList.size > 1) {
                     "+${visibleList.size - 1}"
                 } else if (current.id == "BAT") {
                     current.subtitle
+                } else if (current.type == "TIMER" && current.timerBaseElapsed > 0L) {
+                    val rem = abs(current.timerBaseElapsed - SystemClock.elapsedRealtime())
+                    formatTimeMs(rem)
                 } else {
                     when (current.type) {
                         "WHATSAPP" -> "WA"
@@ -1245,6 +1263,8 @@ class IslandOverlayService : Service() {
                         "NAVIGATION" -> "NAV"
                         "TIMER" -> "TIME"
                         "RECORDING" -> "REC"
+                        "OTP" -> "COPY"
+                        "NOTE" -> "NOTE"
                         else -> ""
                     }
                 }
@@ -1253,10 +1273,10 @@ class IslandOverlayService : Service() {
             rightBadgeText.setTextColor(
                 when {
                     current.id == "BAT" -> Color.parseColor("#4ADE80")
-                    current.type == "WHATSAPP" || current.type == "DELIVERY" -> Color.parseColor("#4ADE80")
+                    current.type == "WHATSAPP" || current.type == "DELIVERY" || current.type == "OTP" -> Color.parseColor("#4ADE80")
                     current.type == "TELEGRAM" || current.type == "NAVIGATION" -> Color.parseColor("#38BDF8")
                     current.type == "INSTAGRAM" -> Color.parseColor("#F472B6")
-                    current.type == "TORCH" || current.type == "TIMER" -> Color.parseColor("#FACC15")
+                    current.type == "TORCH" || current.type == "TIMER" || current.type == "NOTE" -> Color.parseColor("#FACC15")
                     current.type == "RECORDING" -> Color.parseColor("#EF4444")
                     else -> Color.parseColor("#E4E4E7")
                 }
