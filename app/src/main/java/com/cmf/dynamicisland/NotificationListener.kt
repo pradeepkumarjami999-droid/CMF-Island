@@ -1,19 +1,23 @@
 package com.cmf.dynamicisland
 
 import android.app.Notification
-import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import java.util.regex.Pattern
 
 class NotificationListener : NotificationListenerService() {
 
-    companion object {
-        var latestCallContentIntent: PendingIntent? = null
-        var latestCallAnswerIntent: PendingIntent? = null
-        var latestCallDeclineIntent: PendingIntent? = null
-        var isIncomingCall: Boolean = false
+    private val otpRegex = Pattern.compile("(?i)(?:otp|code|verification|pin|passcode|password)[^0-9]{0,18}(\\d{4,6})\\b|\\b(\\d{4,6})\\b[^a-zA-Z0-9]{0,18}(?:is your|otp|verification|code)")
+
+    private fun extractOtp(title: String, text: String): String? {
+        val full = "$title $text"
+        val matcher = otpRegex.matcher(full)
+        if (matcher.find()) {
+            return matcher.group(1) ?: matcher.group(2)
+        }
+        return null
     }
 
     private fun resolveEventType(pkg: String, title: String, text: String, isOngoing: Boolean): String? {
@@ -41,7 +45,6 @@ class NotificationListener : NotificationListenerService() {
             lowerPkg.contains("telegram") -> "TELEGRAM"
             lowerPkg.contains("instagram") -> "INSTAGRAM"
             lowerPkg.contains("messaging") || lowerPkg.contains("mms") || lowerPkg.contains("sms") -> "SMS"
-            lowerPkg.contains("dialer") || lowerPkg.contains("telecom") || lowerPkg.contains("incallui") -> "CALL"
             lowerPkg.contains("deskclock") || lowerPkg.contains("clock") -> {
                 if (isOngoing) "TIMER" else null
             }
@@ -87,49 +90,14 @@ class NotificationListener : NotificationListenerService() {
         }
 
         val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
-        val type = resolveEventType(pkg, title, text, isOngoing) ?: return
+        var type = resolveEventType(pkg, title, text, isOngoing) ?: return
 
-        if (type == "CALL") {
-            latestCallContentIntent = notification.contentIntent
-            var foundAnswer: PendingIntent? = null
-            var foundDecline: PendingIntent? = null
-
-            notification.actions?.forEach { action ->
-                val actTitle = action.title?.toString()?.lowercase() ?: ""
-                when {
-                    actTitle.contains("answer") || actTitle.contains("accept") || actTitle.contains("pick") -> {
-                        foundAnswer = action.actionIntent
-                    }
-                    actTitle.contains("decline") || actTitle.contains("reject") ||
-                    actTitle.contains("hang") || actTitle.contains("end") || actTitle.contains("dismiss") -> {
-                        foundDecline = action.actionIntent
-                    }
-                }
-            }
-
-            // కొన్నిసార్లు బటన్ పేర్లు తెలుగులో ఉన్నా index 0 = Decline, index 1 = Answer గా ఉంటాయి
-            val acts = notification.actions
-            if (acts != null && acts.size >= 2 && foundAnswer == null && foundDecline == null) {
-                foundDecline = acts[0].actionIntent
-                foundAnswer = acts[1].actionIntent
-            } else if (acts != null && acts.size == 1 && foundDecline == null && foundAnswer == null) {
-                foundDecline = acts[0].actionIntent
-            }
-
-            latestCallAnswerIntent = foundAnswer
-            latestCallDeclineIntent = foundDecline
-            isIncomingCall = foundAnswer != null ||
-                text.lowercase().contains("incoming") ||
-                text.lowercase().contains("calling")
-
-            // డిఫాల్ట్ ఆండ్రాయిడ్ కాల్ బానర్ స్క్రీన్‌పై రాకుండా వెంటనే హైడ్ చేయడం
-            try {
-                cancelNotification(sbn.key)
-            } catch (_: Exception) {}
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                try {
-                    snoozeNotification(sbn.key, 60_000L)
-                } catch (_: Exception) {}
+        // SMS లేదా WhatsApp లో OTP ఉంటే దాన్ని ప్రత్యేక "OTP" కార్డ్‌గా మార్చడం
+        var otpCode: String? = null
+        if (type == "SMS" || type == "WHATSAPP") {
+            otpCode = extractOtp(title, text)
+            if (!otpCode.isNullOrEmpty()) {
+                type = "OTP"
             }
         }
 
@@ -144,20 +112,19 @@ class NotificationListener : NotificationListenerService() {
         val intent = Intent("com.cmf.dynamicisland.LIVE_EVENT").apply {
             setPackage(packageName)
             putExtra("type", type)
-            putExtra("title", title)
+            putExtra("title", if (type == "OTP") "OTP: $otpCode" else title)
             putExtra("text", text)
             putExtra("pkg", pkg)
             putExtra("progress", normalizedProgress)
-            putExtra("isIncoming", isIncomingCall)
+            putExtra("otpCode", otpCode ?: "")
+            putExtra("whenTime", notification.`when`)
+            putExtra("usesChronometer", extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false))
+            putExtra("chronometerCountDown", extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false))
         }
         sendBroadcast(intent)
     }
 
-    override fun onNotificationRemoved(
-        sbn: StatusBarNotification?,
-        rankingMap: RankingMap?,
-        reason: Int
-    ) {
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         val pkg = sbn?.packageName ?: return
         if (pkg == packageName) return
 
@@ -169,17 +136,6 @@ class NotificationListener : NotificationListenerService() {
         val text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
 
         val type = resolveEventType(pkg, title, text, isOngoing = true) ?: return
-
-        if (type == "CALL") {
-            // మనం బానర్ దాచడానికి cancel/snooze చేసినప్పుడు ఐలాండ్ ఆగిపోకుండా రక్షణ
-            if (reason == REASON_SNOOZED || reason == REASON_CANCEL) {
-                return
-            }
-            latestCallContentIntent = null
-            latestCallAnswerIntent = null
-            latestCallDeclineIntent = null
-            isIncomingCall = false
-        }
 
         val intent = Intent("com.cmf.dynamicisland.REMOVE_EVENT").apply {
             setPackage(packageName)
