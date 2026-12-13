@@ -91,6 +91,7 @@ class IslandOverlayService : Service() {
     private var isVisible = false
     private var activeIndex = 0
     private var dismissedSongTitle: String? = null
+    private var lastCheckedFg = ""
 
     private val items = mutableListOf<IslandItem>()
     private var activeController: MediaController? = null
@@ -107,11 +108,21 @@ class IslandOverlayService : Service() {
         override fun run() {
             val now = System.currentTimeMillis()
             val removed = items.removeAll { it.expiresAt in 1..now }
-            if (removed) {
-                if (getVisibleItems().isEmpty()) isExpanded = false
-                renderIsland(animateBounds = true)
+
+            refreshMediaControllerIfNeeded()
+            syncSystemItems()
+
+            val currentFg = getForegroundAppFallback().lowercase()
+            val fgChanged = currentFg.isNotEmpty() && currentFg != lastCheckedFg
+            if (fgChanged) {
+                lastCheckedFg = currentFg
             }
-            handler.postDelayed(this, 800L)
+
+            if (getVisibleItems().isEmpty()) {
+                isExpanded = false
+            }
+            renderIsland(animateBounds = removed)
+            handler.postDelayed(this, 500L)
         }
     }
 
@@ -252,7 +263,8 @@ class IslandOverlayService : Service() {
             items.add(0, IslandItem("TORCH", "TORCH", "Torch ON", sub, ""))
         }
 
-        val isPlaying = activeController?.playbackState?.state == PlaybackState.STATE_PLAYING
+        val state = activeController?.playbackState?.state
+        val isPlaying = state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
         if (isPlaying) {
             val meta = activeController?.metadata
             val songTitle = meta?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "Music"
@@ -686,7 +698,7 @@ class IslandOverlayService : Service() {
         return try {
             val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
             val now = System.currentTimeMillis()
-            val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 10_000, now)
+            val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 3_600_000L, now)
             stats?.maxByOrNull { it.lastTimeUsed }?.packageName ?: ""
         } catch (_: Exception) {
             ""
@@ -701,7 +713,7 @@ class IslandOverlayService : Service() {
             when (item.type) {
                 "MUSIC" -> {
                     val activeMediaPkg = activeController?.packageName?.lowercase() ?: ""
-                    val isMusicAppOpen = fg.contains("youtube.music") ||
+                    val isMusicAppOpen = fg.contains("youtube") ||
                         fg.contains("revanced") ||
                         fg.contains("rvx") ||
                         fg.contains("spotify") ||
@@ -1090,6 +1102,22 @@ class IslandOverlayService : Service() {
         }
     }
 
+    private fun refreshMediaControllerIfNeeded() {
+        try {
+            val sessionManager = getSystemService(MEDIA_SESSION_SERVICE) as MediaSessionManager
+            val componentName = ComponentName(this, NotificationListener::class.java)
+            val list = sessionManager.getActiveSessions(componentName)
+            val playing = list.firstOrNull {
+                val st = it.playbackState?.state
+                st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING
+            } ?: list.firstOrNull()
+
+            if (playing != null && playing.sessionToken != activeController?.sessionToken) {
+                bindController(list)
+            }
+        } catch (_: Exception) {}
+    }
+
     private fun setupMediaListener() {
         try {
             val sessionManager = getSystemService(MEDIA_SESSION_SERVICE) as MediaSessionManager
@@ -1103,7 +1131,10 @@ class IslandOverlayService : Service() {
 
     private fun bindController(controllers: List<MediaController>?) {
         activeController?.unregisterCallback(mediaCallback)
-        activeController = if (!controllers.isNullOrEmpty()) controllers[0] else null
+        activeController = controllers?.firstOrNull {
+            val st = it.playbackState?.state
+            st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING
+        } ?: controllers?.firstOrNull()
         activeController?.registerCallback(mediaCallback, handler)
         syncSystemItems()
         renderIsland(animateBounds = false)
