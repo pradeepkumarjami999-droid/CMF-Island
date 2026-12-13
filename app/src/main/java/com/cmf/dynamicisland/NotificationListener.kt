@@ -11,6 +11,9 @@ class NotificationListener : NotificationListenerService() {
 
     companion object {
         var latestCallContentIntent: PendingIntent? = null
+        var latestCallAnswerIntent: PendingIntent? = null
+        var latestCallDeclineIntent: PendingIntent? = null
+        var isIncomingCall: Boolean = false
     }
 
     private fun resolveEventType(pkg: String, title: String, text: String, isOngoing: Boolean): String? {
@@ -26,7 +29,7 @@ class NotificationListener : NotificationListenerService() {
             lowerPkg.contains("ubercab") ||
             lowerPkg.contains("olacabs") ||
             lowerPkg.contains("rapido") ||
-            lowerPkg.contains("grofers") || // Blinkit
+            lowerPkg.contains("grofers") ||
             lowerPkg.contains("zepto") -> {
                 if (isOngoing) "DELIVERY" else null
             }
@@ -65,7 +68,6 @@ class NotificationListener : NotificationListenerService() {
         if (pkg == packageName) return
 
         val notification = sbn.notification ?: return
-        // గ్రూప్ సమ్మరీ డూప్లికేట్ నోటిఫికేషన్‌లను వదిలేయడం
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
 
         val extras = notification.extras ?: return
@@ -89,6 +91,46 @@ class NotificationListener : NotificationListenerService() {
 
         if (type == "CALL") {
             latestCallContentIntent = notification.contentIntent
+            var foundAnswer: PendingIntent? = null
+            var foundDecline: PendingIntent? = null
+
+            notification.actions?.forEach { action ->
+                val actTitle = action.title?.toString()?.lowercase() ?: ""
+                when {
+                    actTitle.contains("answer") || actTitle.contains("accept") || actTitle.contains("pick") -> {
+                        foundAnswer = action.actionIntent
+                    }
+                    actTitle.contains("decline") || actTitle.contains("reject") ||
+                    actTitle.contains("hang") || actTitle.contains("end") || actTitle.contains("dismiss") -> {
+                        foundDecline = action.actionIntent
+                    }
+                }
+            }
+
+            // కొన్నిసార్లు బటన్ పేర్లు తెలుగులో ఉన్నా index 0 = Decline, index 1 = Answer గా ఉంటాయి
+            val acts = notification.actions
+            if (acts != null && acts.size >= 2 && foundAnswer == null && foundDecline == null) {
+                foundDecline = acts[0].actionIntent
+                foundAnswer = acts[1].actionIntent
+            } else if (acts != null && acts.size == 1 && foundDecline == null && foundAnswer == null) {
+                foundDecline = acts[0].actionIntent
+            }
+
+            latestCallAnswerIntent = foundAnswer
+            latestCallDeclineIntent = foundDecline
+            isIncomingCall = foundAnswer != null ||
+                text.lowercase().contains("incoming") ||
+                text.lowercase().contains("calling")
+
+            // డిఫాల్ట్ ఆండ్రాయిడ్ కాల్ బానర్ స్క్రీన్‌పై రాకుండా వెంటనే హైడ్ చేయడం
+            try {
+                cancelNotification(sbn.key)
+            } catch (_: Exception) {}
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    snoozeNotification(sbn.key, 60_000L)
+                } catch (_: Exception) {}
+            }
         }
 
         val progress = extras.getInt(Notification.EXTRA_PROGRESS, -1)
@@ -106,11 +148,16 @@ class NotificationListener : NotificationListenerService() {
             putExtra("text", text)
             putExtra("pkg", pkg)
             putExtra("progress", normalizedProgress)
+            putExtra("isIncoming", isIncomingCall)
         }
         sendBroadcast(intent)
     }
 
-    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+    override fun onNotificationRemoved(
+        sbn: StatusBarNotification?,
+        rankingMap: RankingMap?,
+        reason: Int
+    ) {
         val pkg = sbn?.packageName ?: return
         if (pkg == packageName) return
 
@@ -124,7 +171,14 @@ class NotificationListener : NotificationListenerService() {
         val type = resolveEventType(pkg, title, text, isOngoing = true) ?: return
 
         if (type == "CALL") {
+            // మనం బానర్ దాచడానికి cancel/snooze చేసినప్పుడు ఐలాండ్ ఆగిపోకుండా రక్షణ
+            if (reason == REASON_SNOOZED || reason == REASON_CANCEL) {
+                return
+            }
             latestCallContentIntent = null
+            latestCallAnswerIntent = null
+            latestCallDeclineIntent = null
+            isIncomingCall = false
         }
 
         val intent = Intent("com.cmf.dynamicisland.REMOVE_EVENT").apply {
