@@ -10,6 +10,7 @@ import java.util.regex.Pattern
 class NotificationListener : NotificationListenerService() {
 
     private val otpRegex = Pattern.compile("(?i)(?:otp|code|verification|pin|passcode|password)[^0-9]{0,18}(\\d{4,6})\\b|\\b(\\d{4,6})\\b[^a-zA-Z0-9]{0,18}(?:is your|otp|verification|code)")
+    private val clockTimeRegex = Pattern.compile("\\b(?:(\\d{1,2}):)?(\\d{1,2}):(\\d{2})\\b")
 
     private fun extractOtp(title: String, text: String): String? {
         val full = "$title $text"
@@ -18,6 +19,22 @@ class NotificationListener : NotificationListenerService() {
             return matcher.group(1) ?: matcher.group(2)
         }
         return null
+    }
+
+    private fun extractTimerRemainingMs(title: String, text: String, whenTime: Long): Long {
+        val matcher = clockTimeRegex.matcher("$title $text")
+        if (matcher.find()) {
+            val hours = matcher.group(1)?.toLongOrNull() ?: 0L
+            val mins = matcher.group(2)?.toLongOrNull() ?: 0L
+            val secs = matcher.group(3)?.toLongOrNull() ?: 0L
+            val totalMs = ((hours * 3600L) + (mins * 60L) + secs) * 1000L
+            if (totalMs > 0L) return totalMs
+        }
+        val now = System.currentTimeMillis()
+        if (whenTime > now) {
+            return whenTime - now
+        }
+        return 0L
     }
 
     private fun isClockPackage(pkg: String): Boolean {
@@ -142,21 +159,34 @@ class NotificationListener : NotificationListenerService() {
             -1
         }
 
-        val displayTitle = when (type) {
-            "OTP" -> "OTP: $otpCode"
-            "TIMER" -> text.ifEmpty { title }
-            else -> title
+        var timerRemainingMs = 0L
+        var displayTitle = title
+        var displayText = text
+
+        if (type == "OTP") {
+            displayTitle = "OTP: $otpCode"
+        } else if (type == "TIMER") {
+            timerRemainingMs = extractTimerRemainingMs(title, text, notification.`when`)
+            val titleHasClock = clockTimeRegex.matcher(title).find()
+            val textHasClock = clockTimeRegex.matcher(text).find()
+            displayTitle = when {
+                !titleHasClock && title.isNotEmpty() -> title
+                !textHasClock && text.isNotEmpty() -> text
+                else -> "Timer"
+            }
+            displayText = if (titleHasClock) title else text.ifEmpty { "Running" }
         }
 
         val intent = Intent("com.cmf.dynamicisland.LIVE_EVENT").apply {
             setPackage(packageName)
             putExtra("type", type)
             putExtra("title", displayTitle)
-            putExtra("text", if (type == "TIMER") title else text)
+            putExtra("text", displayText)
             putExtra("pkg", pkg)
             putExtra("progress", normalizedProgress)
             putExtra("otpCode", otpCode ?: "")
             putExtra("whenTime", notification.`when`)
+            putExtra("timerRemainingMs", timerRemainingMs)
             putExtra("usesChronometer", hasChronometer)
             putExtra("chronometerCountDown", extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false))
         }
