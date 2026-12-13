@@ -236,7 +236,7 @@ class IslandOverlayService : Service() {
             when (intent?.action) {
                 "com.cmf.dynamicisland.PIN_NOTE" -> {
                     val note = intent.getStringExtra("note") ?: return
-                    upsertItem(IslandItem("NOTE_PIN", "NOTE", note, "Pinned Note (Swipe to dismiss)", ""))
+                    upsertItem(IslandItem("NOTE_PIN", "NOTE", "Pinned Note", note, ""))
                 }
                 "com.cmf.dynamicisland.LIVE_EVENT" -> {
                     val type = intent.getStringExtra("type") ?: return
@@ -246,11 +246,14 @@ class IslandOverlayService : Service() {
                     val otpCode = intent.getStringExtra("otpCode") ?: ""
                     val isCountDown = intent.getBooleanExtra("chronometerCountDown", false)
                     val whenTime = intent.getLongExtra("whenTime", 0L)
+                    val timerRemainingMs = intent.getLongExtra("timerRemainingMs", 0L)
                     val now = System.currentTimeMillis()
 
-                    val timerBase = if (type == "TIMER" && whenTime > now) {
-                        SystemClock.elapsedRealtime() + (whenTime - now)
-                    } else 0L
+                    val timerBase = when {
+                        type == "TIMER" && timerRemainingMs > 0L -> SystemClock.elapsedRealtime() + timerRemainingMs
+                        type == "TIMER" && whenTime > now -> SystemClock.elapsedRealtime() + (whenTime - now)
+                        else -> 0L
+                    }
 
                     val pkg = intent.getStringExtra("pkg") ?: when (type) {
                         "WHATSAPP" -> "com.whatsapp"
@@ -349,9 +352,14 @@ class IslandOverlayService : Service() {
 
     private fun formatTimeMs(ms: Long): String {
         val totalSec = (ms.coerceAtLeast(0L)) / 1000L
-        val min = totalSec / 60L
+        val hrs = totalSec / 3600L
+        val min = (totalSec % 3600L) / 60L
         val sec = totalSec % 60L
-        return String.format("%02d:%02d", min, sec)
+        return if (hrs > 0L) {
+            String.format("%d:%02d:%02d", hrs, min, sec)
+        } else {
+            String.format("%02d:%02d", min, sec)
+        }
     }
 
     private fun upsertItem(newItem: IslandItem) {
@@ -478,7 +486,8 @@ class IslandOverlayService : Service() {
             )
         }
 
-        val sideWidth = dp(84)
+        val leftSideWidth = dp(106)
+        val rightSideWidth = dp(76)
         val cameraHoleWidth = dp(28)
 
         compactRow = LinearLayout(this).apply {
@@ -489,7 +498,7 @@ class IslandOverlayService : Service() {
         val leftBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(sideWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(leftSideWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
         leftIcon = ImageView(this).apply {
@@ -504,7 +513,9 @@ class IslandOverlayService : Service() {
             setShadowLayer(4f, 0f, 1f, Color.argb(160, 0, 0, 0))
             setPadding(dp(6), 0, 0, 0)
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            ellipsize = TextUtils.TruncateAt.MARQUEE
+            marqueeRepeatLimit = -1
+            isSelected = true
         }
 
         leftBox.addView(leftIcon)
@@ -517,7 +528,7 @@ class IslandOverlayService : Service() {
         val rightBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(sideWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(rightSideWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
         rightBadgeText = TextView(this).apply {
@@ -561,7 +572,7 @@ class IslandOverlayService : Service() {
             gravity = Gravity.CENTER_HORIZONTAL
             visibility = View.GONE
             setPadding(dp(12), dp(12), dp(12), dp(10))
-            minimumWidth = dp(325)
+            minimumWidth = dp(330)
         }
 
         rootContainer.addView(compactRow)
@@ -1088,11 +1099,17 @@ class IslandOverlayService : Service() {
                     ellipsize = TextUtils.TruncateAt.END
                 }
 
+                val expandedSubText = if (item.type == "TIMER" && item.timerBaseElapsed > SystemClock.elapsedRealtime()) {
+                    formatTimeMs(item.timerBaseElapsed - SystemClock.elapsedRealtime())
+                } else {
+                    item.subtitle
+                }
+
                 val subTv = TextView(this).apply {
-                    text = item.subtitle
-                    textSize = 12.5f
-                    setTextColor(Color.parseColor("#D4D4D8"))
-                    maxLines = 2
+                    text = expandedSubText
+                    textSize = if (item.type == "NOTE" || item.type == "TIMER") 13.5f else 12.5f
+                    setTextColor(if (item.type == "NOTE") Color.WHITE else Color.parseColor("#D4D4D8"))
+                    maxLines = if (item.type == "NOTE") 12 else 3
                     ellipsize = TextUtils.TruncateAt.END
                 }
 
@@ -1236,7 +1253,7 @@ class IslandOverlayService : Service() {
                 )
             }
 
-            leftBadgeText.text = current.title
+            leftBadgeText.text = if (current.type == "NOTE") current.subtitle else current.title
 
             if (current.type == "MUSIC" && visibleList.size == 1) {
                 rightBadgeText.visibility = View.GONE
@@ -1263,7 +1280,7 @@ class IslandOverlayService : Service() {
                         "TIMER" -> current.subtitle.ifEmpty { "TIME" }
                         "RECORDING" -> "REC"
                         "OTP" -> "COPY"
-                        "NOTE" -> "NOTE"
+                        "NOTE" -> "PIN"
                         else -> ""
                     }
                 }
