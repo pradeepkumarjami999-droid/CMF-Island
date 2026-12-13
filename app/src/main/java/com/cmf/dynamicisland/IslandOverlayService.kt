@@ -1,5 +1,6 @@
 package com.cmf.dynamicisland
 
+import android.Manifest
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
@@ -19,6 +20,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -106,6 +108,10 @@ class IslandOverlayService : Service() {
     private lateinit var leftBadgeText: TextView
     private lateinit var rightBadgeText: TextView
     private lateinit var waveformContainer: LinearLayout
+    private lateinit var callControlsContainer: LinearLayout
+    private lateinit var btnCompactDecline: TextView
+    private lateinit var btnCompactAnswer: TextView
+
     private val waveBars = mutableListOf<View>()
     private var waveAnimator: ValueAnimator? = null
 
@@ -255,7 +261,7 @@ class IslandOverlayService : Service() {
                 }
                 "com.cmf.dynamicisland.FOREGROUND_CHANGED" -> {
                     val fg = getForegroundAppFallback().lowercase()
-                    val nonAutoDismissTypes = setOf("MUSIC", "NAVIGATION", "DELIVERY", "TIMER", "RECORDING")
+                    val nonAutoDismissTypes = setOf("MUSIC", "NAVIGATION", "DELIVERY", "TIMER", "RECORDING", "CALL")
                     if (fg.isNotEmpty()) {
                         items.removeAll {
                             it.sourcePkg.isNotEmpty() &&
@@ -336,6 +342,94 @@ class IslandOverlayService : Service() {
         )
     }
 
+    private fun createCircleCallButton(symbol: String, bgColor: String, sizePx: Int): TextView {
+        return TextView(this).apply {
+            text = symbol
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
+                setMargins((4 * resources.displayMetrics.density).toInt(), 0, 0, 0)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor(bgColor))
+            }
+            isClickable = true
+        }
+    }
+
+    private fun answerActiveCall() {
+        val optionsBundle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                )
+                .toBundle()
+        } else {
+            null
+        }
+
+        try {
+            val ansPi = NotificationListener.latestCallAnswerIntent
+            if (ansPi != null) {
+                sendPendingIntentWithBypass(ansPi, optionsBundle)
+                NotificationListener.isIncomingCall = false
+                renderIsland(animateBounds = true)
+                return
+            }
+        } catch (_: Exception) {}
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+            ) {
+                val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                @Suppress("DEPRECATION")
+                tm.acceptRingingCall()
+                NotificationListener.isIncomingCall = false
+                renderIsland(animateBounds = true)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun declineOrEndActiveCall() {
+        val optionsBundle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                )
+                .toBundle()
+        } else {
+            null
+        }
+
+        try {
+            val decPi = NotificationListener.latestCallDeclineIntent
+            if (decPi != null) {
+                sendPendingIntentWithBypass(decPi, optionsBundle)
+                items.removeAll { it.type == "CALL" }
+                NotificationListener.isIncomingCall = false
+                renderIsland(animateBounds = true)
+                return
+            }
+        } catch (_: Exception) {}
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+            ) {
+                val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                @Suppress("DEPRECATION")
+                tm.endCall()
+                items.removeAll { it.type == "CALL" }
+                NotificationListener.isIncomingCall = false
+                renderIsland(animateBounds = true)
+            }
+        } catch (_: Exception) {}
+    }
+
     override fun onCreate() {
         super.onCreate()
         removeAnyExistingOverlay()
@@ -398,7 +492,7 @@ class IslandOverlayService : Service() {
             )
         }
 
-        val sideWidth = dp(82)
+        val sideWidth = dp(86)
         val cameraHoleWidth = dp(28)
 
         compactRow = LinearLayout(this).apply {
@@ -469,8 +563,29 @@ class IslandOverlayService : Service() {
             waveformContainer.addView(bar)
         }
 
+        callControlsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        btnCompactDecline = createCircleCallButton("✕", "#EF4444", dp(26)).apply {
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                declineOrEndActiveCall()
+            }
+        }
+        btnCompactAnswer = createCircleCallButton("✓", "#22C55E", dp(26)).apply {
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                answerActiveCall()
+            }
+        }
+        callControlsContainer.addView(btnCompactDecline)
+        callControlsContainer.addView(btnCompactAnswer)
+
         rightBox.addView(rightBadgeText)
         rightBox.addView(waveformContainer)
+        rightBox.addView(callControlsContainer)
 
         compactRow.addView(leftBox)
         compactRow.addView(cameraGap)
@@ -721,6 +836,7 @@ class IslandOverlayService : Service() {
 
         return items.filter { item ->
             when (item.type) {
+                "CALL" -> true
                 "MUSIC" -> {
                     val activeMediaPkg = activeController?.packageName?.lowercase() ?: ""
                     val isMusicAppOpen = fg.contains("youtube") ||
@@ -993,17 +1109,32 @@ class IslandOverlayService : Service() {
                 textCol.addView(titleTv)
                 textCol.addView(subTv)
 
-                val closeBtn = TextView(this).apply {
-                    text = "✕"
-                    textSize = 16f
-                    setTextColor(Color.parseColor("#D4D4D8"))
-                    setPadding(dp(12), dp(6), dp(6), dp(6))
-                    setOnClickListener { removeItem(item) }
-                }
-
                 topLine.addView(iconView)
                 topLine.addView(textCol)
-                topLine.addView(closeBtn)
+
+                if (item.type == "CALL") {
+                    val decBtn = createCircleCallButton("✕", "#EF4444", dp(34)).apply {
+                        setOnClickListener { declineOrEndActiveCall() }
+                    }
+                    topLine.addView(decBtn)
+
+                    if (NotificationListener.isIncomingCall) {
+                        val ansBtn = createCircleCallButton("✓", "#22C55E", dp(34)).apply {
+                            setOnClickListener { answerActiveCall() }
+                        }
+                        topLine.addView(ansBtn)
+                    }
+                } else {
+                    val closeBtn = TextView(this).apply {
+                        text = "✕"
+                        textSize = 16f
+                        setTextColor(Color.parseColor("#D4D4D8"))
+                        setPadding(dp(12), dp(6), dp(6), dp(6))
+                        setOnClickListener { removeItem(item) }
+                    }
+                    topLine.addView(closeBtn)
+                }
+
                 row.addView(topLine)
 
                 if (item.progress in 0..100) {
@@ -1084,12 +1215,21 @@ class IslandOverlayService : Service() {
 
             leftBadgeText.text = current.title
 
-            if (current.type == "MUSIC" && visibleList.size == 1) {
+            if (current.type == "CALL") {
+                stopWaveformAnimation()
+                waveformContainer.visibility = View.GONE
+                rightBadgeText.visibility = View.GONE
+                callControlsContainer.visibility = View.VISIBLE
+                btnCompactDecline.visibility = View.VISIBLE
+                btnCompactAnswer.visibility = if (NotificationListener.isIncomingCall) View.VISIBLE else View.GONE
+            } else if (current.type == "MUSIC" && visibleList.size == 1) {
+                callControlsContainer.visibility = View.GONE
                 rightBadgeText.visibility = View.GONE
                 waveformContainer.visibility = View.VISIBLE
                 startWaveformAnimation()
             } else {
                 stopWaveformAnimation()
+                callControlsContainer.visibility = View.GONE
                 waveformContainer.visibility = View.GONE
                 rightBadgeText.visibility = View.VISIBLE
                 rightBadgeText.text = if (visibleList.size > 1) {
@@ -1105,7 +1245,6 @@ class IslandOverlayService : Service() {
                         "NAVIGATION" -> "NAV"
                         "TIMER" -> "TIME"
                         "RECORDING" -> "REC"
-                        "CALL" -> "CALL"
                         else -> ""
                     }
                 }
@@ -1114,7 +1253,7 @@ class IslandOverlayService : Service() {
             rightBadgeText.setTextColor(
                 when {
                     current.id == "BAT" -> Color.parseColor("#4ADE80")
-                    current.type == "WHATSAPP" || current.type == "DELIVERY" || current.type == "CALL" -> Color.parseColor("#4ADE80")
+                    current.type == "WHATSAPP" || current.type == "DELIVERY" -> Color.parseColor("#4ADE80")
                     current.type == "TELEGRAM" || current.type == "NAVIGATION" -> Color.parseColor("#38BDF8")
                     current.type == "INSTAGRAM" -> Color.parseColor("#F472B6")
                     current.type == "TORCH" || current.type == "TIMER" -> Color.parseColor("#FACC15")
