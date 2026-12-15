@@ -41,9 +41,11 @@ import android.transition.TransitionSet
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
@@ -107,6 +109,7 @@ class IslandOverlayService : Service() {
 
     private var isExpanded = false
     private var isVisible = false
+    private var isSwipingOrAnimating = false
     private var activeIndex = 0
     private var dismissedSongTitle: String? = null
     private var lastPlayingTimestamp: Long = 0L
@@ -120,13 +123,15 @@ class IslandOverlayService : Service() {
 
     private val periodicUpdater = object : Runnable {
         override fun run() {
-            refreshMediaControllerIfNeeded()
-            syncMusicItem()
+            if (!isSwipingOrAnimating) {
+                refreshMediaControllerIfNeeded()
+                syncMusicItem()
 
-            if (getVisibleItems().isEmpty()) {
-                isExpanded = false
+                if (getVisibleItems().isEmpty()) {
+                    isExpanded = false
+                }
+                renderIsland(animateBounds = false)
             }
-            renderIsland(animateBounds = false)
             handler.postDelayed(this, 500L)
         }
     }
@@ -137,8 +142,10 @@ class IslandOverlayService : Service() {
             if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING || st == PlaybackState.STATE_CONNECTING) {
                 lastPlayingTimestamp = System.currentTimeMillis()
             }
-            syncMusicItem()
-            renderIsland(animateBounds = false)
+            if (!isSwipingOrAnimating) {
+                syncMusicItem()
+                renderIsland(animateBounds = false)
+            }
         }
 
         override fun onMetadataChanged(metadata: MediaMetadata?) {
@@ -147,8 +154,10 @@ class IslandOverlayService : Service() {
                 dismissedSongTitle = null
                 lastPlayingTimestamp = System.currentTimeMillis()
             }
-            syncMusicItem()
-            renderIsland(animateBounds = false)
+            if (!isSwipingOrAnimating) {
+                syncMusicItem()
+                renderIsland(animateBounds = false)
+            }
         }
     }
 
@@ -191,14 +200,16 @@ class IslandOverlayService : Service() {
                     val type = intent.getStringExtra("type") ?: return
                     if (type == "TIMER") {
                         val removed = items.removeAll { it.type == "TIMER" }
-                        if (removed) {
+                        if (removed && !isSwipingOrAnimating) {
                             if (getVisibleItems().isEmpty()) isExpanded = false
                             renderIsland(animateBounds = true)
                         }
                     }
                 }
                 "com.cmf.dynamicisland.FOREGROUND_CHANGED" -> {
-                    renderIsland(animateBounds = false)
+                    if (!isSwipingOrAnimating) {
+                        renderIsland(animateBounds = false)
+                    }
                 }
                 "com.cmf.dynamicisland.UPDATE_STYLE" -> {
                     applyGlassStyle()
@@ -256,7 +267,9 @@ class IslandOverlayService : Service() {
         items.removeAll { it.id == newItem.id }
         items.add(0, newItem)
         activeIndex = 0
-        renderIsland(animateBounds = true)
+        if (!isSwipingOrAnimating) {
+            renderIsland(animateBounds = true)
+        }
     }
 
     private fun syncMusicItem() {
@@ -317,7 +330,7 @@ class IslandOverlayService : Service() {
 
         IslandAccessibilityService.onScreenTouchedOutside = {
             handler.post {
-                if (isExpanded) {
+                if (isExpanded && !isSwipingOrAnimating) {
                     isExpanded = false
                     renderIsland(animateBounds = true)
                 }
@@ -331,7 +344,7 @@ class IslandOverlayService : Service() {
             visibility = View.GONE
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(48), 0, dp(48), dp(14))
+            setPadding(dp(72), 0, dp(72), dp(14))
         }
         windowHost = host
 
@@ -449,17 +462,19 @@ class IslandOverlayService : Service() {
         rootContainer.addView(expandedStackContainer)
         host.addView(rootContainer)
 
-        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        // వెన్నలా స్మూత్ ఫింగర్-ట్రాకింగ్ + VelocityTracker స్వైప్
+        val touchSlop = (ViewConfiguration.get(this).scaledTouchSlop * 0.75f).toInt()
         var downRawX = 0f
         var downRawY = 0f
         var isDragging = false
         var longPressTriggered = false
+        var velocityTracker: VelocityTracker? = null
 
         val longPressRunnable = Runnable {
             if (!isDragging) {
                 longPressTriggered = true
                 rootContainer.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                rootContainer.animate().scaleX(1f).scaleY(1f).setDuration(100).start()
+                rootContainer.animate().scaleX(1f).scaleY(1f).setDuration(90).start()
                 isExpanded = !isExpanded
                 renderIsland(animateBounds = true)
             }
@@ -467,7 +482,7 @@ class IslandOverlayService : Service() {
 
         rootContainer.setOnTouchListener { v, event ->
             if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
-                if (isExpanded) {
+                if (isExpanded && !isSwipingOrAnimating) {
                     isExpanded = false
                     renderIsland(animateBounds = true)
                 }
@@ -481,24 +496,31 @@ class IslandOverlayService : Service() {
                     downRawY = event.rawY
                     isDragging = false
                     longPressTriggered = false
+                    isSwipingOrAnimating = true
+
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain()
+                    velocityTracker?.addMovement(event)
+
                     v.pivotX = v.width / 2f
                     v.pivotY = v.height / 2f
-                    v.animate().scaleX(0.97f).scaleY(0.97f).setDuration(80).start()
-                    handler.postDelayed(longPressRunnable, 380L)
+                    v.animate().scaleX(0.97f).scaleY(0.97f).setDuration(70).start()
+                    handler.postDelayed(longPressRunnable, 360L)
                     true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(event)
                     val dx = event.rawX - downRawX
                     val dy = event.rawY - downRawY
-                    if (!isDragging && abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.1f) {
+                    if (!isDragging && abs(dx) > touchSlop && abs(dx) > abs(dy)) {
                         isDragging = true
                         handler.removeCallbacks(longPressRunnable)
-                        v.animate().scaleX(1f).scaleY(1f).setDuration(60).start()
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(50).start()
                     }
                     if (isDragging) {
-                        v.translationX = dx * 0.85f
-                        val fadeRatio = (1f - (abs(dx) / dp(220).toFloat())).coerceIn(0.35f, 1f)
+                        v.translationX = dx
+                        val fadeRatio = (1f - (abs(dx) / dp(210).toFloat())).coerceIn(0.25f, 1f)
                         v.alpha = fadeRatio
                     }
                     true
@@ -506,38 +528,55 @@ class IslandOverlayService : Service() {
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     handler.removeCallbacks(longPressRunnable)
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(100).start()
+                    velocityTracker?.addMovement(event)
+                    velocityTracker?.computeCurrentVelocity(1000)
+                    val vx = velocityTracker?.xVelocity ?: 0f
+                    velocityTracker?.recycle()
+                    velocityTracker = null
+
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(80).start()
 
                     if (isDragging) {
                         val dx = event.rawX - downRawX
-                        val threshold = dp(48).toFloat()
+                        val distThreshold = dp(34).toFloat()
+                        val velThreshold = 350f
                         val visibleList = getVisibleItems()
+                        val isSwipeSuccess = event.actionMasked == MotionEvent.ACTION_UP &&
+                            visibleList.isNotEmpty() &&
+                            (abs(dx) >= distThreshold || (abs(vx) >= velThreshold && abs(dx) > dp(14)))
 
-                        if (abs(dx) >= threshold && visibleList.isNotEmpty() && event.actionMasked == MotionEvent.ACTION_UP) {
-                            val dir = if (dx > 0) 1f else -1f
+                        if (isSwipeSuccess) {
+                            val dir = if (dx != 0f) (if (dx > 0f) 1f else -1f) else (if (vx > 0f) 1f else -1f)
                             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
 
                             if (visibleList.size > 1) {
                                 v.animate()
-                                    .translationX(dir * dp(130).toFloat())
+                                    .translationX(dir * dp(160).toFloat())
                                     .alpha(0f)
-                                    .setDuration(130)
-                                    .setInterpolator(DecelerateInterpolator())
+                                    .setDuration(120)
+                                    .setInterpolator(AccelerateInterpolator(1.2f))
                                     .setListener(object : AnimatorListenerAdapter() {
                                         override fun onAnimationEnd(animation: Animator) {
                                             v.animate().setListener(null)
-                                            activeIndex = if (dx < 0) {
+                                            activeIndex = if (dir < 0f) {
                                                 (activeIndex + 1) % visibleList.size
                                             } else {
                                                 (activeIndex - 1 + visibleList.size) % visibleList.size
                                             }
-                                            v.translationX = -dir * dp(90).toFloat()
+                                            v.translationX = -dir * dp(110).toFloat()
+                                            v.alpha = 0f
                                             renderIsland(animateBounds = false)
                                             v.animate()
                                                 .translationX(0f)
                                                 .alpha(1f)
-                                                .setDuration(220)
-                                                .setInterpolator(OvershootInterpolator(1.05f))
+                                                .setDuration(200)
+                                                .setInterpolator(DecelerateInterpolator(1.4f))
+                                                .setListener(object : AnimatorListenerAdapter() {
+                                                    override fun onAnimationEnd(anim: Animator) {
+                                                        v.animate().setListener(null)
+                                                        isSwipingOrAnimating = false
+                                                    }
+                                                })
                                                 .start()
                                         }
                                     })
@@ -545,16 +584,26 @@ class IslandOverlayService : Service() {
                             } else {
                                 val targetItem = visibleList[0]
                                 v.animate()
-                                    .translationX(dir * dp(240).toFloat())
+                                    .translationX(dir * dp(260).toFloat())
                                     .alpha(0f)
-                                    .setDuration(160)
-                                    .setInterpolator(DecelerateInterpolator())
+                                    .setDuration(150)
+                                    .setInterpolator(AccelerateInterpolator(1.2f))
                                     .setListener(object : AnimatorListenerAdapter() {
                                         override fun onAnimationEnd(animation: Animator) {
                                             v.animate().setListener(null)
+                                            // మధ్యలోకి రాకుండా నేరుగా హైడ్ చేసి ఆ తర్వాతే రీసెట్ చేయడం
+                                            windowHost?.visibility = View.GONE
+                                            isVisible = false
+                                            isExpanded = false
                                             v.translationX = 0f
                                             v.alpha = 1f
-                                            removeItem(targetItem)
+                                            v.scaleX = 1f
+                                            v.scaleY = 1f
+                                            items.removeAll { it.id == targetItem.id }
+                                            if (targetItem.id == "MUSIC") {
+                                                dismissedSongTitle = targetItem.title
+                                            }
+                                            isSwipingOrAnimating = false
                                         }
                                     })
                                     .start()
@@ -563,19 +612,28 @@ class IslandOverlayService : Service() {
                             v.animate()
                                 .translationX(0f)
                                 .alpha(1f)
-                                .setDuration(200)
-                                .setInterpolator(OvershootInterpolator(1.1f))
+                                .setDuration(180)
+                                .setInterpolator(DecelerateInterpolator(1.4f))
+                                .setListener(object : AnimatorListenerAdapter() {
+                                    override fun onAnimationEnd(animation: Animator) {
+                                        v.animate().setListener(null)
+                                        isSwipingOrAnimating = false
+                                    }
+                                })
                                 .start()
                         }
-                    } else if (!longPressTriggered && event.actionMasked == MotionEvent.ACTION_UP) {
-                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        val visibleList = getVisibleItems()
-                        if (isExpanded) {
-                            isExpanded = false
-                            renderIsland(animateBounds = true)
-                        } else if (visibleList.isNotEmpty()) {
-                            val current = visibleList[activeIndex.coerceIn(0, visibleList.size - 1)]
-                            openItemApp(current)
+                    } else {
+                        isSwipingOrAnimating = false
+                        if (!longPressTriggered && event.actionMasked == MotionEvent.ACTION_UP) {
+                            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            val visibleList = getVisibleItems()
+                            if (isExpanded) {
+                                isExpanded = false
+                                renderIsland(animateBounds = true)
+                            } else if (visibleList.isNotEmpty()) {
+                                val current = visibleList[activeIndex.coerceIn(0, visibleList.size - 1)]
+                                openItemApp(current)
+                            }
                         }
                     }
                     isDragging = false
@@ -849,6 +907,7 @@ class IslandOverlayService : Service() {
     }
 
     private fun renderIsland(animateBounds: Boolean) {
+        if (isSwipingOrAnimating) return
         if (!isWindowAttached) {
             attachWindowSafely()
             if (!isWindowAttached) return
@@ -1112,11 +1171,12 @@ class IslandOverlayService : Service() {
 
     private fun animateShow() {
         val host = windowHost ?: return
-        rootContainer.animate().cancel()
+        if (isSwipingOrAnimating) return
         host.visibility = View.VISIBLE
 
         if (isVisible) return
         isVisible = true
+        rootContainer.animate().cancel()
         rootContainer.translationX = 0f
         rootContainer.translationY = 0f
         rootContainer.alpha = 1f
@@ -1192,8 +1252,10 @@ class IslandOverlayService : Service() {
             st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING
         } ?: controllers?.firstOrNull()
         activeController?.registerCallback(mediaCallback, handler)
-        syncMusicItem()
-        renderIsland(animateBounds = false)
+        if (!isSwipingOrAnimating) {
+            syncMusicItem()
+            renderIsland(animateBounds = false)
+        }
     }
 
     private fun startForegroundNotification() {
